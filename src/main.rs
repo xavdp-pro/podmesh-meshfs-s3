@@ -1,5 +1,5 @@
-//! MeshFS S3 Gateway (`meshfs-s3` v2.3.0)
-//! Sovereign S3-Compatible Object Storage Gateway backed by the MeshFS 4 MiB SHA-256 CAS Pool.
+//! MeshFS S3 Gateway (`meshfs-s3` v2.5.1)
+//! Sovereign S3-Compatible Object Storage Gateway backed by the MeshFS 4 MiB SHA-256/BLAKE3 CAS Pool.
 //!
 //! Hardened Post-Audit Edition (Claude Fable 5.1 & GPT-6 Astra Validated):
 //! - Zero-Duplication Universal CAS: Objects stored via S3 share `/var/lib/meshfs/chunks/<prefix>/<sha256>`
@@ -8,7 +8,10 @@
 //!   incrementally without buffering multi-gigabyte objects in RAM.
 //! - Full Cryptographic Auth (AWS SigV4 Derived Key + Presigned HMAC-SHA256 + Fail-Closed Daemon Credentials).
 //! - Fail-Closed WORM Object Lock across `PutObject`, `CreateMultipartUpload`, `CompleteMultipartUpload`, and `DeleteObject`.
+//! - Per-Principal Context Extraction (`S3PrincipalContext`) & `x-amz-copy-source` Lineage Forwarding.
+//! - Deterministic HTTP `507 Insufficient Storage` (`<Code>QuotaExceeded</Code>`) mapping on `ENOSPC` / Quarantine Exhaustion.
 //! - Strict Anti-Traversal Validation on Bucket Names and Multipart `uploadId`s + XML Escaping + `O_NOFOLLOW`.
+#![forbid(unsafe_code)]
 
 use axum::{
     body::{Body, Bytes},
@@ -39,8 +42,216 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
-pub const VERSION: &str = "2.4.1";
+pub const VERSION: &str = "2.5.3";
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB canonical MeshFS CAS chunk size
+
+// =============================================================================
+// Per-Principal SigV4 Credentials, Header Sanitization & HMAC Signing (`v2.5.2`)
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3PrincipalCredential {
+    pub access_key: String,
+    pub secret_key: String,
+    pub principal_id: String,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3PrincipalContext {
+    pub principal_id: String,
+    pub device_id: String,
+    pub session_id: String,
+    pub source_ip: String,
+    pub copy_source_inode: Option<String>,
+}
+
+impl Default for S3PrincipalContext {
+    fn default() -> Self {
+        Self {
+            principal_id: "s3-anonymous".to_string(),
+            device_id: "s3-gateway".to_string(),
+            session_id: "s3-session".to_string(),
+            source_ip: "127.0.0.1".to_string(),
+            copy_source_inode: None,
+        }
+    }
+}
+
+/// Strips ALL untrusted `x-meshfs-*` and `x-podmesh-*` headers from incoming external S3 requests
+/// so an external client can never spoof `principal_id`, `device_id`, `volume_class`, or `context-hmac`.
+pub fn strip_untrusted_meshfs_headers(headers: &mut HeaderMap) {
+    let untrusted: Vec<_> = headers
+        .keys()
+        .filter(|k| {
+            let s = k.as_str();
+            s.starts_with("x-meshfs-") || s.starts_with("x-podmesh-")
+        })
+        .cloned()
+        .collect();
+    for k in untrusted {
+        headers.remove(k);
+    }
+}
+
+/// Parses `MESHFS_S3_PRINCIPALS` from either a JSON array of `S3PrincipalCredential` or a
+/// comma/semicolon-separated list of `access_key:secret_key:principal_id:device_id` tuples.
+pub fn parse_principals_spec(spec: &str) -> Vec<S3PrincipalCredential> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(parsed) = serde_json::from_str::<Vec<S3PrincipalCredential>>(trimmed) {
+            return parsed
+                .into_iter()
+                .filter(|c| !c.access_key.trim().is_empty() && !c.secret_key.trim().is_empty())
+                .collect();
+        }
+    }
+    let mut out = Vec::new();
+    for entry in trimmed.split([',', ';']) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = entry.splitn(4, ':').collect();
+        if parts.len() >= 2 {
+            let ak = parts[0].trim();
+            let sk = parts[1].trim();
+            if ak.is_empty() || sk.is_empty() {
+                continue;
+            }
+            let pid = parts
+                .get(2)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("s3:{}", ak));
+            let did = parts
+                .get(3)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "s3-client".to_string());
+            out.push(S3PrincipalCredential {
+                access_key: ak.to_string(),
+                secret_key: sk.to_string(),
+                principal_id: pid,
+                device_id: did,
+            });
+        }
+    }
+    out
+}
+
+/// Derives an `S3PrincipalContext` **exclusively** from the authenticated `S3PrincipalCredential`.
+/// Never reads `x-meshfs-*` or `x-podmesh-*` headers from the client request.
+pub fn build_authenticated_s3_principal_context(
+    cred: &S3PrincipalCredential,
+    headers: &HeaderMap,
+) -> S3PrincipalContext {
+    let session_id = headers
+        .get("x-amz-security-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "s3-session".to_string());
+
+    let source_ip = headers
+        .get("x-forwarded-for")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+
+    let copy_source_inode = headers
+        .get("x-amz-copy-source")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split('?')
+                .next()
+                .unwrap_or(s)
+                .trim()
+                .trim_start_matches('/')
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
+
+    S3PrincipalContext {
+        principal_id: cred.principal_id.clone(),
+        device_id: cred.device_id.clone(),
+        session_id,
+        source_ip,
+        copy_source_inode,
+    }
+}
+
+/// Derives the 32-byte `blake3::keyed_hash` key from `MESHFS_INTERNAL_HMAC_KEY`.
+pub fn derive_internal_hmac_key(secret: &str) -> [u8; 32] {
+    blake3::derive_key(
+        "podmesh-meshfs-v2.5.2-internal-principal-context-hmac",
+        secret.trim().as_bytes(),
+    )
+}
+
+/// Signs the outbound `S3PrincipalContext` using `blake3::keyed_hash` (`X-MeshFS-Context-Hmac` + `X-MeshFS-Context-Ts`).
+/// Fails closed if `hmac_secret` is empty.
+pub fn sign_principal_forwarding_headers(
+    ctx: &S3PrincipalContext,
+    timestamp_secs: i64,
+    hmac_secret: &str,
+) -> Result<Vec<(&'static str, String)>, (StatusCode, &'static str)> {
+    if hmac_secret.trim().is_empty() {
+        return Err((StatusCode::FORBIDDEN, "InternalHmacKeyMissing"));
+    }
+    let key = derive_internal_hmac_key(hmac_secret);
+    let payload = format!(
+        "{}|{}|{}|{}|{}|{}",
+        ctx.principal_id,
+        ctx.device_id,
+        ctx.session_id,
+        ctx.source_ip,
+        ctx.copy_source_inode.as_deref().unwrap_or(""),
+        timestamp_secs
+    );
+    let sig_hex = blake3::keyed_hash(&key, payload.as_bytes())
+        .to_hex()
+        .to_string();
+
+    let mut out = vec![
+        ("x-meshfs-principal-id", ctx.principal_id.clone()),
+        ("x-meshfs-device-id", ctx.device_id.clone()),
+        ("x-meshfs-session-id", ctx.session_id.clone()),
+        ("x-meshfs-source-ip", ctx.source_ip.clone()),
+        ("x-meshfs-context-ts", timestamp_secs.to_string()),
+        ("x-meshfs-context-hmac", sig_hex),
+    ];
+    if let Some(ref src) = ctx.copy_source_inode {
+        out.push(("x-meshfs-copy-source-inode", src.clone()));
+    }
+    Ok(out)
+}
+
+/// Map storage / quarantine I/O errors to deterministic S3 HTTP status & XML error code.
+/// Specifically maps `ENOSPC` / `QuotaExceeded` / `No space left` to `507 Insufficient Storage`
+/// with `<Code>QuotaExceeded</Code>` so `rclone` halts cleanly instead of looping on generic 500s.
+pub fn map_storage_error_to_s3(err_msg: &str) -> (StatusCode, &'static str) {
+    let lower = err_msg.to_ascii_lowercase();
+    if err_msg.contains("ENOSPC")
+        || err_msg.contains("QuotaExceeded")
+        || lower.contains("no space left")
+        || lower.contains("quota exceeded")
+        || lower.contains("insufficient storage")
+        || lower.contains("os error 28")
+    {
+        (StatusCode::INSUFFICIENT_STORAGE, "QuotaExceeded")
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+    }
+}
 
 // =============================================================================
 // Cryptographic Helpers (BLAKE3 SIMD CAS + RFC 2104 HMAC-SHA256 for AWS SigV4)
@@ -617,6 +828,7 @@ pub struct S3State {
     pub s3_dir: PathBuf,
     pub access_key: String,
     pub secret_key: String,
+    pub principals: HashMap<String, S3PrincipalCredential>,
     pub bind_addr: String,
 }
 
@@ -649,14 +861,72 @@ impl S3State {
         fs::create_dir_all(s3_dir.join("multipart"))?;
         fs::create_dir_all(s3_dir.join("quotas"))?;
         let _ = fs::set_permissions(s3_dir, fs::Permissions::from_mode(0o700));
+
+        let mut principals = HashMap::new();
+        if !access_key.is_empty() && !secret_key.is_empty() {
+            principals.insert(
+                access_key.clone(),
+                S3PrincipalCredential {
+                    access_key: access_key.clone(),
+                    secret_key: secret_key.clone(),
+                    principal_id: format!("s3:{}", access_key),
+                    device_id: "s3-primary".to_string(),
+                },
+            );
+        }
+        let mut raw_principals = std::env::var("MESHFS_S3_PRINCIPALS").unwrap_or_default();
+        if raw_principals.is_empty() {
+            if let Ok(content) = fs::read_to_string("/etc/meshfs/s3.env") {
+                for line in content.lines() {
+                    let line = line.trim();
+                    if let Some(v) = line.strip_prefix("MESHFS_S3_PRINCIPALS=") {
+                        raw_principals = v.trim_matches('"').trim_matches('\'').to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        for p in parse_principals_spec(&raw_principals) {
+            principals.insert(p.access_key.clone(), p);
+        }
+
         Ok(Self {
             cas_root: cas_root.to_path_buf(),
             cas,
             s3_dir: s3_dir.to_path_buf(),
             access_key,
             secret_key,
+            principals,
             bind_addr,
         })
+    }
+
+    pub fn register_principal(
+        &mut self,
+        access_key: &str,
+        secret_key: &str,
+        principal_id: &str,
+        device_id: &str,
+    ) {
+        self.principals.insert(
+            access_key.to_string(),
+            S3PrincipalCredential {
+                access_key: access_key.to_string(),
+                secret_key: secret_key.to_string(),
+                principal_id: principal_id.to_string(),
+                device_id: device_id.to_string(),
+            },
+        );
+    }
+
+    pub fn lookup_principal(&self, access_key: &str) -> Option<S3PrincipalCredential> {
+        let mut matched: Option<S3PrincipalCredential> = None;
+        for cred in self.principals.values() {
+            if constant_time_eq(access_key, &cred.access_key) {
+                matched = Some(cred.clone());
+            }
+        }
+        matched
     }
 
     pub fn quota_path(&self, bucket: &str) -> PathBuf {
@@ -1169,10 +1439,10 @@ impl S3State {
     }
 
     /// Cryptographic Request Verification (Fail-Closed on all branches):
-    /// 1. Presigned URL (`X-Amz-Signature`): verifies AccessKeyId, expiration, and HMAC-SHA256 / SigV4 signature.
-    /// 2. Explicit Headers (`x-amz-access-key` + `x-amz-secret-key`): constant-time comparison.
-    /// 3. Standard AWS Signature V4 Header (`Authorization: AWS4-HMAC-SHA256 ...`): derives `kSigning` from
-    ///    `self.secret_key` and verifies `Signature=<hex>` against `HMAC(kSigning, StringToSign)`.
+    /// 1. Presigned URL (`X-Amz-Signature`): verifies AccessKeyId against `self.principals`, expiration, and HMAC-SHA256 / SigV4 signature.
+    /// 2. Explicit Headers (`x-amz-access-key` + `x-amz-secret-key`): constant-time comparison against `self.principals`.
+    /// 3. Standard AWS Signature V4 Header (`Authorization: AWS4-HMAC-SHA256 ...`): looks up the `S3PrincipalCredential`
+    ///    by `AccessKeyId`, derives `kSigning` from that principal's `secret_key`, and verifies `Signature=<hex>`.
     pub fn verify_request_auth(
         &self,
         method: &Method,
@@ -1180,6 +1450,17 @@ impl S3State {
         headers: &HeaderMap,
         query: &HashMap<String, String>,
     ) -> Result<(), (StatusCode, &'static str)> {
+        self.verify_request_auth_principal(method, uri, headers, query)
+            .map(|_| ())
+    }
+
+    pub fn verify_request_auth_principal(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        query: &HashMap<String, String>,
+    ) -> Result<S3PrincipalCredential, (StatusCode, &'static str)> {
         // Branch 1: Presigned URL (`X-Amz-Signature`)
         if let Some(sig) = query.get("X-Amz-Signature") {
             if sig.len() != 64 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1190,9 +1471,9 @@ impl S3State {
                 .ok_or((StatusCode::FORBIDDEN, "InvalidAccessKeyId"))?;
             let cred_parts: Vec<&str> = cred.split('/').collect();
             let cred_key = cred_parts.first().copied().unwrap_or("");
-            if !constant_time_eq(cred_key, &self.access_key) {
-                return Err((StatusCode::FORBIDDEN, "InvalidAccessKeyId"));
-            }
+            let matched_principal = self
+                .lookup_principal(cred_key)
+                .ok_or((StatusCode::FORBIDDEN, "InvalidAccessKeyId"))?;
             let expires_val: i64 = query
                 .get("X-Amz-Expires")
                 .and_then(|s| s.parse().ok())
@@ -1213,13 +1494,16 @@ impl S3State {
                 // Check direct HMAC or full SigV4 query signature
                 let direct_canonical =
                     format!("{}\n{}\n{}", method.as_str(), uri.path(), expires_val);
-                let direct_expected =
-                    hmac_sha256_hex(self.secret_key.as_bytes(), direct_canonical.as_bytes());
+                let direct_expected = hmac_sha256_hex(
+                    matched_principal.secret_key.as_bytes(),
+                    direct_canonical.as_bytes(),
+                );
                 if constant_time_eq(sig, &direct_expected) {
-                    return Ok(());
+                    return Ok(matched_principal);
                 }
                 if cred_parts.len() >= 5 {
-                    let expected_v4 = self.compute_sigv4_presigned_signature(
+                    let expected_v4 = self.compute_sigv4_presigned_signature_for_key(
+                        &matched_principal.secret_key,
                         method,
                         uri.path(),
                         headers,
@@ -1230,7 +1514,7 @@ impl S3State {
                         cred_parts[3],
                     );
                     if constant_time_eq(sig, &expected_v4) {
-                        return Ok(());
+                        return Ok(matched_principal);
                     }
                 }
                 return Err((StatusCode::FORBIDDEN, "SignatureDoesNotMatch"));
@@ -1241,11 +1525,12 @@ impl S3State {
                 return Err((StatusCode::FORBIDDEN, "RequestExpired"));
             }
             let canonical = format!("{}\n{}\n{}", method.as_str(), uri.path(), expires_val);
-            let expected = hmac_sha256_hex(self.secret_key.as_bytes(), canonical.as_bytes());
+            let expected =
+                hmac_sha256_hex(matched_principal.secret_key.as_bytes(), canonical.as_bytes());
             if !constant_time_eq(sig, &expected) {
                 return Err((StatusCode::FORBIDDEN, "SignatureDoesNotMatch"));
             }
-            return Ok(());
+            return Ok(matched_principal);
         }
 
         // Branch 2: Explicit `x-amz-access-key` + `x-amz-secret-key` headers
@@ -1253,8 +1538,10 @@ impl S3State {
             headers.get("x-amz-access-key").and_then(|v| v.to_str().ok()),
             headers.get("x-amz-secret-key").and_then(|v| v.to_str().ok()),
         ) {
-            if constant_time_eq(ak, &self.access_key) && constant_time_eq(sk, &self.secret_key) {
-                return Ok(());
+            if let Some(matched_principal) = self.lookup_principal(ak) {
+                if constant_time_eq(sk, &matched_principal.secret_key) {
+                    return Ok(matched_principal);
+                }
             }
             return Err((StatusCode::FORBIDDEN, "SignatureDoesNotMatch"));
         }
@@ -1286,12 +1573,13 @@ impl S3State {
                 if scope.len() < 5 || scope[4] != "aws4_request" {
                     return Err((StatusCode::FORBIDDEN, "InvalidAccessKeyId"));
                 }
-                if !constant_time_eq(scope[0], &self.access_key) {
-                    return Err((StatusCode::FORBIDDEN, "InvalidAccessKeyId"));
-                }
+                let matched_principal = self
+                    .lookup_principal(scope[0])
+                    .ok_or((StatusCode::FORBIDDEN, "InvalidAccessKeyId"))?;
 
                 let expected_sig = self
-                    .compute_sigv4_header_signature(
+                    .compute_sigv4_header_signature_for_key(
+                        &matched_principal.secret_key,
                         method,
                         uri.path(),
                         query,
@@ -1306,11 +1594,19 @@ impl S3State {
                 if !constant_time_eq(sig_hex, &expected_sig) {
                     return Err((StatusCode::FORBIDDEN, "SignatureDoesNotMatch"));
                 }
-                return Ok(());
+                return Ok(matched_principal);
             }
             if let Some(token) = auth.strip_prefix("Bearer ") {
                 if constant_time_eq(token.trim(), &self.secret_key) {
-                    return Ok(());
+                    if let Some(primary) = self.lookup_principal(&self.access_key) {
+                        return Ok(primary);
+                    }
+                    return Ok(S3PrincipalCredential {
+                        access_key: self.access_key.clone(),
+                        secret_key: self.secret_key.clone(),
+                        principal_id: format!("s3:{}", self.access_key),
+                        device_id: "s3-primary".to_string(),
+                    });
                 }
                 return Err((StatusCode::FORBIDDEN, "SignatureDoesNotMatch"));
             }
@@ -1320,8 +1616,9 @@ impl S3State {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compute_sigv4_header_signature(
+    pub fn compute_sigv4_header_signature_for_key(
         &self,
+        secret_key: &str,
         method: &Method,
         path: &str,
         query: &HashMap<String, String>,
@@ -1375,13 +1672,14 @@ impl S3State {
             sha256_hex(canonical_request.as_bytes())
         );
         let signing_key =
-            derive_sigv4_signing_key(&self.secret_key, date_yyyymmdd, region, service);
+            derive_sigv4_signing_key(secret_key, date_yyyymmdd, region, service);
         Some(hmac_sha256_hex(&signing_key, string_to_sign.as_bytes()))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn compute_sigv4_presigned_signature(
+    fn compute_sigv4_presigned_signature_for_key(
         &self,
+        secret_key: &str,
         method: &Method,
         path: &str,
         headers: &HeaderMap,
@@ -1434,7 +1732,7 @@ impl S3State {
             sha256_hex(canonical_request.as_bytes())
         );
         let signing_key =
-            derive_sigv4_signing_key(&self.secret_key, date_yyyymmdd, region, service);
+            derive_sigv4_signing_key(secret_key, date_yyyymmdd, region, service);
         hmac_sha256_hex(&signing_key, string_to_sign.as_bytes())
     }
 }
@@ -1593,9 +1891,10 @@ async fn bucket_handler(
     AxumPath(bucket): AxumPath<String>,
     method: Method,
     uri: Uri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    strip_untrusted_meshfs_headers(&mut headers);
     if let Err((code, err)) = state.verify_request_auth(&method, &uri, &headers, &query) {
         return s3_error_xml(code, err, "Authentication failed");
     }
@@ -1704,13 +2003,16 @@ async fn object_handler(
     AxumPath((bucket, key)): AxumPath<(String, String)>,
     method: Method,
     uri: Uri,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
     body: Body,
 ) -> Response {
-    if let Err((code, err)) = state.verify_request_auth(&method, &uri, &headers, &query) {
-        return s3_error_xml(code, err, "Authentication failed");
-    }
+    strip_untrusted_meshfs_headers(&mut headers);
+    let authed_principal =
+        match state.verify_request_auth_principal(&method, &uri, &headers, &query) {
+            Ok(p) => p,
+            Err((code, err)) => return s3_error_xml(code, err, "Authentication failed"),
+        };
     let bdir = match state.checked_bucket_dir(&bucket) {
         Ok(d) => d,
         Err((code, err)) => return s3_error_xml(code, err, "Invalid bucket name"),
@@ -1719,6 +2021,7 @@ async fn object_handler(
     if clean_key.is_empty() {
         return s3_error_xml(StatusCode::BAD_REQUEST, "InvalidKey", "Object key is empty");
     }
+    let principal_ctx = build_authenticated_s3_principal_context(&authed_principal, &headers);
 
     match method {
         Method::POST => {
@@ -1865,6 +2168,23 @@ async fn object_handler(
                 {
                     return s3_error_xml(code, "QuotaExceeded", &msg);
                 }
+                let mut mpart_user_meta = BTreeMap::new();
+                mpart_user_meta.insert(
+                    "meshfs-principal-id".to_string(),
+                    principal_ctx.principal_id.clone(),
+                );
+                mpart_user_meta.insert(
+                    "meshfs-device-id".to_string(),
+                    principal_ctx.device_id.clone(),
+                );
+                mpart_user_meta.insert(
+                    "meshfs-source-ip".to_string(),
+                    principal_ctx.source_ip.clone(),
+                );
+                if let Some(ref copy_src) = principal_ctx.copy_source_inode {
+                    mpart_user_meta
+                        .insert("meshfs-copy-source-inode".to_string(), copy_src.clone());
+                }
                 let manifest = ObjectManifest {
                     bucket: bucket.clone(),
                     key: clean_key.clone(),
@@ -1875,16 +2195,14 @@ async fn object_handler(
                     created_at: Utc::now().to_rfc3339(),
                     retain_until: meta.retain_until,
                     lock_mode: meta.lock_mode,
-                    user_meta: BTreeMap::new(),
+                    user_meta: mpart_user_meta,
                     chunks: combined_chunks,
                 };
                 let target_manifest = state.object_manifest_path(&bucket, &clean_key);
                 if let Err(e) = atomic_write_json(&target_manifest, &manifest) {
-                    return s3_error_xml(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "InternalError",
-                        &e.to_string(),
-                    );
+                    let msg = e.to_string();
+                    let (code, err_code) = map_storage_error_to_s3(&msg);
+                    return s3_error_xml(code, err_code, &msg);
                 }
                 let _ = fs::remove_dir_all(&mdir);
                 let xml = format!(
@@ -1900,6 +2218,7 @@ async fn object_handler(
                     [
                         ("content-type", "application/xml"),
                         ("x-podmesh-cas-merkle-root", merkle_root.as_str()),
+                        ("x-meshfs-principal-id", principal_ctx.principal_id.as_str()),
                     ],
                     xml,
                 )
@@ -1940,11 +2259,9 @@ async fn object_handler(
                 let (chunks, total_size, _) = match state.ingest_async_body(body).await {
                     Ok(v) => v,
                     Err(e) => {
-                        return s3_error_xml(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "InternalError",
-                            &e.to_string(),
-                        )
+                        let msg = e.to_string();
+                        let (code, err_code) = map_storage_error_to_s3(&msg);
+                        return s3_error_xml(code, err_code, &msg);
                     }
                 };
                 let part_etag = compute_merkle_root(&chunks);
@@ -1956,11 +2273,9 @@ async fn object_handler(
                 };
                 let part_path = mdir.join(format!("part-{:05}.json", part_number));
                 if let Err(e) = atomic_write_json(&part_path, &part_manifest) {
-                    return s3_error_xml(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "InternalError",
-                        &e.to_string(),
-                    );
+                    let msg = e.to_string();
+                    let (code, err_code) = map_storage_error_to_s3(&msg);
+                    return s3_error_xml(code, err_code, &msg);
                 }
                 return (
                     StatusCode::OK,
@@ -2007,17 +2322,97 @@ async fn object_handler(
                     }
                 }
             }
+            user_meta.insert(
+                "meshfs-principal-id".to_string(),
+                principal_ctx.principal_id.clone(),
+            );
+            user_meta.insert(
+                "meshfs-device-id".to_string(),
+                principal_ctx.device_id.clone(),
+            );
+            user_meta.insert(
+                "meshfs-source-ip".to_string(),
+                principal_ctx.source_ip.clone(),
+            );
+            if let Some(ref copy_src) = principal_ctx.copy_source_inode {
+                user_meta.insert("meshfs-copy-source-inode".to_string(), copy_src.clone());
+            }
 
             let (chunks, total_size, new_chunks) = match state.ingest_async_body(body).await {
                 Ok(v) => v,
                 Err(e) => {
-                    return s3_error_xml(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "InternalError",
-                        &e.to_string(),
-                    )
+                    let msg = e.to_string();
+                    let (code, err_code) = map_storage_error_to_s3(&msg);
+                    return s3_error_xml(code, err_code, &msg);
                 }
             };
+
+            // Optional end-to-end Sentinel forwarding (`MESHFS_SENTINEL_URL`) with fail-closed `blake3::keyed_hash` signing
+            if let Ok(sentinel_url) = std::env::var("MESHFS_SENTINEL_URL") {
+                let sentinel_url = sentinel_url.trim().to_string();
+                if !sentinel_url.is_empty() {
+                    let hmac_secret =
+                        std::env::var("MESHFS_INTERNAL_HMAC_KEY").unwrap_or_default();
+                    let signed_hdrs = match sign_principal_forwarding_headers(
+                        &principal_ctx,
+                        Utc::now().timestamp(),
+                        &hmac_secret,
+                    ) {
+                        Ok(h) => h,
+                        Err((code, err_code)) => {
+                            return s3_error_xml(
+                                code,
+                                err_code,
+                                "Fail-closed: MESHFS_INTERNAL_HMAC_KEY required when MESHFS_SENTINEL_URL is enabled",
+                            );
+                        }
+                    };
+                    let mut payload_bytes = Vec::with_capacity(total_size as usize);
+                    for c in &chunks {
+                        if let Ok(b) = state.cas.read_chunk(&c.id) {
+                            payload_bytes.extend_from_slice(&b);
+                        }
+                    }
+                    let target_url = format!(
+                        "{}/api/v1/meshfs/files/stream?volume={}&path=/{}",
+                        sentinel_url.trim_end_matches('/'),
+                        bucket,
+                        clean_key
+                    );
+                    let client = reqwest::Client::new();
+                    let mut req_builder = client.post(&target_url).body(payload_bytes);
+                    for (hk, hv) in signed_hdrs {
+                        req_builder = req_builder.header(hk, hv);
+                    }
+                    match req_builder.send().await {
+                        Ok(resp) => {
+                            let status = resp.status();
+                            if status == reqwest::StatusCode::FORBIDDEN {
+                                let body_txt = resp.text().await.unwrap_or_default();
+                                return s3_error_xml(
+                                    StatusCode::FORBIDDEN,
+                                    "AccessDenied",
+                                    &body_txt,
+                                );
+                            } else if status == reqwest::StatusCode::INSUFFICIENT_STORAGE {
+                                let body_txt = resp.text().await.unwrap_or_default();
+                                return s3_error_xml(
+                                    StatusCode::INSUFFICIENT_STORAGE,
+                                    "QuotaExceeded",
+                                    &body_txt,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            return s3_error_xml(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "ServiceUnavailable",
+                                &format!("MeshFS Sentinel unreachable: {}", e),
+                            );
+                        }
+                    }
+                }
+            }
 
             match state.finalize_manifest(
                 &bucket,
@@ -2035,6 +2430,7 @@ async fn object_handler(
                         ("ETag", format!("\"{}\"", manifest.etag)),
                         ("x-podmesh-cas-merkle-root", manifest.merkle_root),
                         ("x-podmesh-cas-new-chunks", new_chunks.to_string()),
+                        ("x-meshfs-principal-id", principal_ctx.principal_id),
                     ],
                     "",
                 )
@@ -2047,9 +2443,14 @@ async fn object_handler(
                     } else if code == StatusCode::INSUFFICIENT_STORAGE {
                         "QuotaExceeded"
                     } else {
-                        "InternalError"
+                        map_storage_error_to_s3(&msg).1
                     };
-                    s3_error_xml(code, err_code, &msg)
+                    let effective_code = if err_code == "QuotaExceeded" {
+                        StatusCode::INSUFFICIENT_STORAGE
+                    } else {
+                        code
+                    };
+                    s3_error_xml(effective_code, err_code, &msg)
                 }
             }
         }
@@ -2360,7 +2761,7 @@ async fn handle_uds_client(stream: UnixStream, state: Arc<S3State>) {
 #[command(
     name = "meshfs-s3",
     version = VERSION,
-    about = "MeshFS S3 Gateway (v2.4.1) — Sovereign S3 Object Storage backed by 4 MiB BLAKE3 CAS"
+    about = "MeshFS S3 Gateway (v2.5.3) — Sovereign S3 Object Storage backed by 4 MiB BLAKE3 CAS"
 )]
 struct Cli {
     #[arg(long, visible_alias = "data-dir", global = true, default_value = "/var/lib/meshfs")]
@@ -3105,5 +3506,101 @@ mod tests {
         assert_eq!(rep.reclaimed_bytes, 600);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sigv4_multi_principal_strips_forged_headers_and_signs_hmac_context() {
+        let tmp = std::env::temp_dir().join(format!("meshfs_s3_test_p252_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mut state = S3State::new(
+            &tmp.join("cas"),
+            &tmp.join("s3"),
+            "AKIAADMIN".to_string(),
+            "secret-admin".to_string(),
+            "127.0.0.1:9000".to_string(),
+        )
+        .unwrap();
+        let parsed = parse_principals_spec(
+            "AKIAATTACKER01:secret-attacker-01:attacker-01:compromised-ws-09,AKIAALICECLEAN:secret-alice-clean:alice-clean:workstation-01",
+        );
+        assert_eq!(parsed.len(), 2);
+        for cred in parsed {
+            state.register_principal(
+                &cred.access_key,
+                &cred.secret_key,
+                &cred.principal_id,
+                &cred.device_id,
+            );
+        }
+
+        let mut hdrs = HeaderMap::new();
+        // Attacker authenticates with AKIAATTACKER01 but attempts to frame `alice-clean` via forged headers:
+        hdrs.insert("x-amz-access-key", "AKIAATTACKER01".parse().unwrap());
+        hdrs.insert("x-amz-secret-key", "secret-attacker-01".parse().unwrap());
+        hdrs.insert("x-meshfs-principal-id", "alice-clean".parse().unwrap());
+        hdrs.insert("x-podmesh-principal-id", "alice-clean".parse().unwrap());
+        hdrs.insert("x-meshfs-volume-class", "block-image".parse().unwrap());
+        hdrs.insert("x-meshfs-context-hmac", "deadbeef".parse().unwrap());
+        hdrs.insert("x-forwarded-for", "198.51.100.215, 198.51.100.1".parse().unwrap());
+        hdrs.insert("x-amz-copy-source", "/corp-share/report.xlsx.tmp".parse().unwrap());
+
+        // 1. Strip untrusted client headers at ingress
+        strip_untrusted_meshfs_headers(&mut hdrs);
+        assert!(hdrs.get("x-meshfs-principal-id").is_none());
+        assert!(hdrs.get("x-podmesh-principal-id").is_none());
+        assert!(hdrs.get("x-meshfs-volume-class").is_none());
+        assert!(hdrs.get("x-meshfs-context-hmac").is_none());
+
+        // 2. Verify SigV4 / access-key credentials and derive PrincipalContext exclusively from verified entry
+        let uri: Uri = "/corp-share/report.xlsx".parse().unwrap();
+        let verified = state
+            .verify_request_auth_principal(
+                &Method::PUT,
+                &uri,
+                &hdrs,
+                &HashMap::new(),
+            )
+            .expect("valid attacker credential");
+        assert_eq!(verified.principal_id, "attacker-01");
+        assert_eq!(verified.device_id, "compromised-ws-09");
+
+        let ctx = build_authenticated_s3_principal_context(&verified, &hdrs);
+        assert_eq!(ctx.principal_id, "attacker-01");
+        assert_eq!(ctx.device_id, "compromised-ws-09");
+        assert_eq!(ctx.source_ip, "198.51.100.215");
+        assert_eq!(
+            ctx.copy_source_inode.as_deref(),
+            Some("corp-share/report.xlsx.tmp")
+        );
+
+        // 3. Sign outbound headers with shared HMAC secret (fail closed if secret is empty)
+        assert!(sign_principal_forwarding_headers(&ctx, 1700000000, "").is_err());
+        let fwd = sign_principal_forwarding_headers(&ctx, 1700000000, "sovereign-hmac-252")
+            .expect("HMAC signing must succeed with shared secret");
+        assert!(fwd.contains(&("x-meshfs-principal-id", "attacker-01".to_string())));
+        assert!(!fwd.contains(&("x-meshfs-principal-id", "alice-clean".to_string())));
+        assert!(fwd.contains(&(
+            "x-meshfs-copy-source-inode",
+            "corp-share/report.xlsx.tmp".to_string()
+        )));
+        assert!(fwd.iter().any(|(k, v)| *k == "x-meshfs-context-hmac" && v.len() == 64));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_enospc_maps_to_507_quota_exceeded_for_rclone() {
+        let (code1, s3_err1) = map_storage_error_to_s3("No space left on device (os error 28)");
+        assert_eq!(code1, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(s3_err1, "QuotaExceeded");
+
+        let (code2, s3_err2) =
+            map_storage_error_to_s3("Quarantine fork ENOSPC: QuotaExceeded on volume");
+        assert_eq!(code2, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(s3_err2, "QuotaExceeded");
+
+        let (code3, s3_err3) = map_storage_error_to_s3("unexpected socket reset");
+        assert_eq!(code3, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(s3_err3, "InternalError");
     }
 }

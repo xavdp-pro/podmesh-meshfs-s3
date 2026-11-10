@@ -1,4 +1,4 @@
-# INTENT — `podmesh-meshfs-s3` (v2.4.1)
+# INTENT — `podmesh-meshfs-s3` (v2.5.3)
 
 ## Why `podmesh-meshfs-s3` Exists
 

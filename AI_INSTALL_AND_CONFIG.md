@@ -1,4 +1,4 @@
-# AI-First Installation & Configuration Guide — `podmesh-meshfs-s3` (`v2.3.0`)
+# AI-First Installation & Configuration Guide — `podmesh-meshfs-s3` (`v2.5.3`)
 
 This document provides the **100% headless, deterministic AI-First operating contract** for installing, bootstrapping, configuring, and verifying **`podmesh-meshfs-s3`** (`/usr/bin/meshfs-s3`) on Debian 13 (Trixie) and Proxmox VE 9.x without any web UI.
 
@@ -46,7 +46,7 @@ Expected JSON output from `meshfs-s3 status`:
   "s3_dir": "/var/lib/meshfs/s3",
   "service": "meshfs-s3",
   "status": "ok",
-  "version": "2.3.0"
+  "version": "2.5.3"
 }
 ```
 

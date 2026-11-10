@@ -1,4 +1,4 @@
-# `podmesh-meshfs-s3` (`v2.4.1`) — Sovereign S3 Gateway on MeshFS 4 MiB CAS
+# `podmesh-meshfs-s3` (`v2.5.3`) — Sovereign S3 Gateway on MeshFS 4 MiB CAS
 
 `podmesh-meshfs-s3` (`/usr/bin/meshfs-s3`) is the **Pure Rust S3-Compatible Object Storage Gateway** for the PodMesh and MeshFS ecosystem on Debian 13 (Trixie) and Proxmox VE 9.x.
 
@@ -34,6 +34,6 @@ sudo apt-get install -y podmesh-meshfs podmesh-meshfs-s3
 ## Repository Structure
 
 - `src/main.rs` — Pure Rust `meshfs-s3` S3 REST server (`axum`), shared 4 MiB BLAKE3 CAS engine, UDS control server, and CLI.
-- `packaging/build-deb-meshfs-s3.sh` — Reproducible Debian 13 `.deb` builder (`podmesh-meshfs-s3_2.3.0_amd64.deb`).
+- `packaging/build-deb-meshfs-s3.sh` — Reproducible Debian 13 `.deb` builder (`podmesh-meshfs-s3_2.5.3_amd64.deb`).
 - `AI_INSTALL_AND_CONFIG.md` — 100% headless AI-First installation and configuration specification.
 - `INTENT.md`, `LAW.md`, `LINEAGE.md`, `AGENTS.md`, `DEDICATION.md`, `LICENSE`.

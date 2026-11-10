@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# PodMesh MeshFS S3 Gateway v2.3.0 — Debian 13 (Trixie) Package Builder
+# PodMesh MeshFS S3 Gateway v2.5.3 — Debian 13 (Trixie) Package Builder
 # Hardened under Claude Fable 5.1 & GPT-6 Astra Counter-Reviews:
 #  - Enforces 0755 on ./ and OS directories; 0700 on /etc/meshfs & /var/lib/meshfs/s3
 #  - Debian 13 usrmerge compliance (/usr/lib/systemd/system/meshfs-s3.service)
@@ -13,7 +13,7 @@ set -euo pipefail
 umask 0022
 
 PKG_NAME="podmesh-meshfs-s3"
-PKG_VERSION="2.4.1"
+PKG_VERSION="2.5.3"
 PKG_ARCH="amd64"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$(mktemp -d /tmp/build-${PKG_NAME}.XXXXXX)"
@@ -40,7 +40,7 @@ install -m 0755 "${RUST_BIN}" "${BUILD_DIR}/usr/bin/meshfs-s3"
 
 cat <<'EOF' > "${BUILD_DIR}/etc/meshfs/s3.json"
 {
-  "version": "2.3.0",
+  "version": "2.5.3",
   "bind_addr": "127.0.0.1:9000",
   "cas_dir": "/var/lib/meshfs",
   "s3_dir": "/var/lib/meshfs/s3",
@@ -57,7 +57,7 @@ chmod 0644 "${BUILD_DIR}/DEBIAN/conffiles"
 
 cat <<'EOF' > "${BUILD_DIR}/usr/lib/systemd/system/meshfs-s3.service"
 [Unit]
-Description=PodMesh MeshFS S3 Gateway v2.3.0 (4 MiB SHA-256 CAS Object Storage)
+Description=PodMesh MeshFS S3 Gateway v2.5.3 (4 MiB SHA-256 CAS Object Storage)
 After=network-online.target meshfs.service
 Wants=network-online.target meshfs.service
 Documentation=https://github.com/xavdp-pro/podmesh-meshfs-s3
@@ -89,11 +89,11 @@ Section: admin
 Priority: optional
 Architecture: ${PKG_ARCH}
 Installed-Size: ${INSTALLED_SIZE}
-Depends: libc6 (>= 2.38), podmesh-meshfs (>= 2.3.0)
+Depends: libc6 (>= 2.38), podmesh-meshfs (>= 2.5.3)
 Provides: meshfs-s3, podmesh-s3
 Maintainer: Xavier de Poorter <xavier@xavdp.pro>
 Homepage: https://github.com/xavdp-pro/podmesh-meshfs-s3
-Description: Sovereign S3-Compatible Object Storage Gateway backed by MeshFS CAS (v2.4.1)
+Description: Sovereign S3-Compatible Object Storage Gateway backed by MeshFS CAS (v2.5.3)
  Pure Rust S3 Object Storage Gateway and AI-First CLI sharing the MeshFS
  4 MiB FastCDC SHA-256 Content-Addressable Storage pool. Supports O(1)
  Multipart Upload sealing, HTTP 206 Range slicing, WORM Object Lock
@@ -138,7 +138,7 @@ EOT
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl enable meshfs-s3.service >/dev/null 2>&1 || true
         systemctl restart meshfs-s3.service >/dev/null 2>&1 || true
-        echo "[MeshFS-S3] Service meshfs-s3.service (v2.4.1) enabled and started on 127.0.0.1:9000 + /var/lib/meshfs/s3.sock."
+        echo "[MeshFS-S3] Service meshfs-s3.service (v2.5.3) enabled and started on 127.0.0.1:9000 + /var/lib/meshfs/s3.sock."
     fi
 fi
 

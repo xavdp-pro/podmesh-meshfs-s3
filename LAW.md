@@ -1,4 +1,4 @@
-# LAW — Architectural & Mathematical Invariants of `podmesh-meshfs-s3` (v2.4.1)
+# LAW — Architectural & Mathematical Invariants of `podmesh-meshfs-s3` (v2.5.3)
 
 1. **Universal CAS Isomorphism ($\Omega_{\text{CAS}}$)**:
    - Every S3 object $O = (B, K)$ is represented as an atomic JSON Merkle manifest $\mathcal{M}_{B,K}$ referencing immutable $\le 4\text{ MiB}$ SHA-256 chunks in `/var/lib/meshfs/chunks/<prefix>/<blake3>`.
