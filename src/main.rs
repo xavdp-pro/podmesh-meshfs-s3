@@ -30,20 +30,208 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, BufReader as StdBufReader, BufWriter, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
 };
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
 };
 
-pub const VERSION: &str = "2.5.3";
+pub const VERSION: &str = "2.5.4";
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB canonical MeshFS CAS chunk size
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S3AclOp {
+    Read,
+    CreateNew,
+    Overwrite,
+    Delete,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SharedIamFile {
+    #[serde(default)]
+    users: BTreeMap<String, SharedIamUser>,
+    #[serde(default)]
+    volume_policies: BTreeMap<String, SharedVolumeAclPolicy>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SharedIamUser {
+    user_id: String,
+    access_key: String,
+    #[serde(default)]
+    groups: std::collections::BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SharedVolumeAclPolicy {
+    #[serde(default)]
+    acl_enabled: bool,
+    #[serde(default)]
+    rules: Vec<SharedAclRule>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct SharedAclRule {
+    path: String,
+    subject: String,
+    permission: String,
+}
+
+fn s3_norm_acl_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn s3_path_specificity(rule_path: &str, target_path: &str) -> Option<usize> {
+    let rp = s3_norm_acl_path(rule_path);
+    let tp = s3_norm_acl_path(target_path);
+    if rp == tp {
+        return Some(usize::MAX);
+    }
+    if rp == "/" {
+        return Some(1);
+    }
+    if tp.starts_with(&format!("{}/", rp)) {
+        return Some(rp.len() + 1);
+    }
+    None
+}
+
+fn s3_perm_rank(p: &str) -> u8 {
+    match p.trim().to_ascii_lowercase().as_str() {
+        "deny" => 0,
+        "r" | "read" => 1,
+        "append" => 2,
+        "rw" | "readwrite" | "read-write" => 3,
+        "admin" => 4,
+        _ => 0,
+    }
+}
+
+impl S3State {
+    /// Returns `Ok(None)` when `iam.json` does not exist (ACL-free default),
+    /// `Ok(Some(iam))` when parsed cleanly, or `Err(())` (fail-closed!) if `iam.json` is corrupt.
+    fn load_shared_iam(&self) -> Result<Option<SharedIamFile>, ()> {
+        let p = self.cas_root.join("iam.json");
+        if !p.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(p).map_err(|_| ())?;
+        let parsed: SharedIamFile = serde_json::from_str(&raw).map_err(|_| ())?;
+        Ok(Some(parsed))
+    }
+
+    fn resolve_s3_subjects(&self, iam: &SharedIamFile, principal_id: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        out.insert("*".to_string());
+        let uid = principal_id
+            .trim()
+            .strip_prefix("user:")
+            .or_else(|| principal_id.trim().strip_prefix("s3:"))
+            .unwrap_or_else(|| principal_id.trim());
+        if !uid.is_empty() {
+            out.insert(format!("user:{}", uid));
+            if let Some(u) = iam.users.get(uid) {
+                for g in &u.groups {
+                    out.insert(format!("group:{}", g));
+                }
+            }
+            for u in iam.users.values() {
+                if u.access_key == uid {
+                    out.insert(format!("user:{}", u.user_id));
+                    for g in &u.groups {
+                        out.insert(format!("group:{}", g));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Evaluates `MeshIAM` ACLs for S3 requests.
+    /// **ACL-Free by Default**: returns `true` whenever `iam.json` is absent or `acl_enabled == false`!
+    pub fn check_s3_acl(
+        &self,
+        bucket: &str,
+        key: &str,
+        principal_id: &str,
+        op: S3AclOp,
+    ) -> bool {
+        let iam = match self.load_shared_iam() {
+            Ok(None) => return true,
+            Ok(Some(i)) => i,
+            Err(()) => return false, // Fail-closed on corrupt iam.json!
+        };
+        let Some(pol) = iam.volume_policies.get(bucket) else {
+            return true;
+        };
+        if !pol.acl_enabled {
+            return true;
+        }
+        let subjects = self.resolve_s3_subjects(&iam, principal_id);
+        for r in &pol.rules {
+            if s3_perm_rank(&r.permission) == 0
+                && subjects.contains(&r.subject)
+                && s3_path_specificity(&r.path, key).is_some()
+            {
+                return false;
+            }
+        }
+        let mut best_spec = 0usize;
+        let mut best_rank: Option<u8> = None;
+        for r in &pol.rules {
+            if !subjects.contains(&r.subject) {
+                continue;
+            }
+            if let Some(spec) = s3_path_specificity(&r.path, key) {
+                let rk = s3_perm_rank(&r.permission);
+                if spec > best_spec {
+                    best_spec = spec;
+                    best_rank = Some(rk);
+                } else if spec == best_spec && best_rank.map_or(true, |cur| rk > cur) {
+                    best_rank = Some(rk);
+                }
+            }
+        }
+        let Some(rank) = best_rank else {
+            return false;
+        };
+        match op {
+            S3AclOp::Read => rank >= 1,
+            S3AclOp::CreateNew => rank >= 2,
+            S3AclOp::Overwrite | S3AclOp::Delete => rank >= 3,
+        }
+    }
+
+    pub fn is_s3_key_visible(&self, bucket: &str, key: &str, principal_id: &str) -> bool {
+        self.check_s3_acl(bucket, key, principal_id, S3AclOp::Read)
+    }
+}
 
 // =============================================================================
 // Per-Principal SigV4 Credentials, Header Sanitization & HMAC Signing (`v2.5.2`)
@@ -381,12 +569,13 @@ pub fn is_valid_upload_id(upload_id: &str) -> bool {
 }
 
 pub fn create_secure_temp_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
 }
 
 // =============================================================================
@@ -860,6 +1049,7 @@ impl S3State {
         fs::create_dir_all(s3_dir.join("buckets"))?;
         fs::create_dir_all(s3_dir.join("multipart"))?;
         fs::create_dir_all(s3_dir.join("quotas"))?;
+        #[cfg(unix)]
         let _ = fs::set_permissions(s3_dir, fs::Permissions::from_mode(0o700));
 
         let mut principals = HashMap::new();
@@ -1895,9 +2085,11 @@ async fn bucket_handler(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     strip_untrusted_meshfs_headers(&mut headers);
-    if let Err((code, err)) = state.verify_request_auth(&method, &uri, &headers, &query) {
-        return s3_error_xml(code, err, "Authentication failed");
-    }
+    let authed_principal =
+        match state.verify_request_auth_principal(&method, &uri, &headers, &query) {
+            Ok(p) => p,
+            Err((code, err)) => return s3_error_xml(code, err, "Authentication failed"),
+        };
     let bdir = match state.checked_bucket_dir(&bucket) {
         Ok(d) => d,
         Err((code, err)) => return s3_error_xml(code, err, "Invalid bucket name"),
@@ -1962,6 +2154,9 @@ async fn bucket_handler(
                     }
                 }
             }
+            objects.retain(|o| {
+                state.is_s3_key_visible(&bucket, &o.key, &authed_principal.principal_id)
+            });
             objects.sort_by(|a, b| a.key.cmp(&b.key));
             if headers
                 .get("accept")
@@ -2022,6 +2217,29 @@ async fn object_handler(
         return s3_error_xml(StatusCode::BAD_REQUEST, "InvalidKey", "Object key is empty");
     }
     let principal_ctx = build_authenticated_s3_principal_context(&authed_principal, &headers);
+    let s3_acl_op = match method {
+        Method::GET | Method::HEAD => S3AclOp::Read,
+        Method::DELETE => S3AclOp::Delete,
+        _ => {
+            if state.object_manifest_path(&bucket, &clean_key).exists() {
+                S3AclOp::Overwrite
+            } else {
+                S3AclOp::CreateNew
+            }
+        }
+    };
+    if !state.check_s3_acl(
+        &bucket,
+        &clean_key,
+        &principal_ctx.principal_id,
+        s3_acl_op,
+    ) {
+        return s3_error_xml(
+            StatusCode::FORBIDDEN,
+            "AccessDenied",
+            "Access denied by MeshIAM folder/file ACL policy",
+        );
+    }
 
     match method {
         Method::POST => {
@@ -2249,11 +2467,32 @@ async fn object_handler(
                         return s3_error_xml(code, err, "Multipart upload session not found")
                     }
                 };
-                if !mdir.join("meta.json").exists() {
+                let meta_path = mdir.join("meta.json");
+                if !meta_path.exists() {
                     return s3_error_xml(
                         StatusCode::NOT_FOUND,
                         "NoSuchUpload",
                         "Multipart upload session not found",
+                    );
+                }
+                let meta: MultipartSessionMeta = match fs::read(&meta_path).and_then(|b| {
+                    serde_json::from_slice(&b)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return s3_error_xml(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "InternalError",
+                            &e.to_string(),
+                        )
+                    }
+                };
+                if meta.bucket != bucket || meta.key != clean_key {
+                    return s3_error_xml(
+                        StatusCode::BAD_REQUEST,
+                        "InvalidRequest",
+                        "Multipart uploadId does not match target bucket/key",
                     );
                 }
                 let (chunks, total_size, _) = match state.ingest_async_body(body).await {
@@ -2603,11 +2842,32 @@ async fn object_handler(
                         return s3_error_xml(code, err, "Multipart upload session not found")
                     }
                 };
-                if !mdir.exists() {
+                let meta_path = mdir.join("meta.json");
+                if !meta_path.exists() {
                     return s3_error_xml(
                         StatusCode::NOT_FOUND,
                         "NoSuchUpload",
                         "Multipart upload session not found",
+                    );
+                }
+                let meta: MultipartSessionMeta = match fs::read(&meta_path).and_then(|b| {
+                    serde_json::from_slice(&b)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return s3_error_xml(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "InternalError",
+                            &e.to_string(),
+                        )
+                    }
+                };
+                if meta.bucket != bucket || meta.key != clean_key {
+                    return s3_error_xml(
+                        StatusCode::BAD_REQUEST,
+                        "InvalidRequest",
+                        "Multipart uploadId does not match target bucket/key",
                     );
                 }
                 let _ = fs::remove_dir_all(&mdir);
@@ -2650,6 +2910,7 @@ pub struct UdsRequest {
     pub max_bytes: Option<u64>,
 }
 
+#[cfg(unix)]
 async fn handle_uds_client(stream: UnixStream, state: Arc<S3State>) {
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
@@ -2969,23 +3230,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?);
 
             let sock_path = cli.socket.clone();
-            if sock_path.exists() {
-                let _ = fs::remove_file(&sock_path);
-            }
-            if let Some(parent) = sock_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let uds_listener = UnixListener::bind(&sock_path)?;
-            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-            let uds_state = state.clone();
-            tokio::spawn(async move {
-                while let Ok((stream, _)) = uds_listener.accept().await {
-                    let st = uds_state.clone();
-                    tokio::spawn(async move {
-                        handle_uds_client(stream, st).await;
-                    });
+            #[cfg(unix)]
+            {
+                if sock_path.exists() {
+                    let _ = fs::remove_file(&sock_path);
                 }
-            });
+                if let Some(parent) = sock_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let uds_listener = UnixListener::bind(&sock_path)?;
+                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+                let uds_state = state.clone();
+                tokio::spawn(async move {
+                    while let Ok((stream, _)) = uds_listener.accept().await {
+                        let st = uds_state.clone();
+                        tokio::spawn(async move {
+                            handle_uds_client(stream, st).await;
+                        });
+                    }
+                });
+            }
 
             let app = Router::new()
                 .route("/healthz", get(healthz_handler))
@@ -3008,17 +3272,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         Commands::Status => {
-            let mut stream = UnixStream::connect(&cli.socket).await?;
-            stream.write_all(b"{\"op\":\"status\"}\n").await?;
-            let mut buf = String::new();
-            BufReader::new(stream).read_line(&mut buf).await?;
-            println!("{}", buf.trim());
+            #[cfg(unix)]
+            {
+                let mut stream = UnixStream::connect(&cli.socket).await?;
+                stream.write_all(b"{\"op\":\"status\"}\n").await?;
+                let mut buf = String::new();
+                BufReader::new(stream).read_line(&mut buf).await?;
+                println!("{}", buf.trim());
+            }
+            #[cfg(not(unix))]
+            {
+                let resp = reqwest::get("http://127.0.0.1:9000/healthz").await?;
+                println!("{}", resp.text().await?);
+            }
         }
 
         Commands::Gc {
             grace_seconds,
             dry_run,
         } => {
+            #[cfg(unix)]
             if let Ok(mut stream) = UnixStream::connect(&cli.socket).await {
                 let req = serde_json::json!({
                     "op": "gc",
@@ -3031,7 +3304,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut buf = String::new();
                 BufReader::new(stream).read_line(&mut buf).await?;
                 println!("{}", buf.trim());
-            } else {
+                return Ok(());
+            }
+            {
                 let (access_key, secret_key) = load_credentials(false)?;
                 let state = S3State::with_peers(
                     &cli.cas_dir,
