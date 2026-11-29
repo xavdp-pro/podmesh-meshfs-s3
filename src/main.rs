@@ -18,7 +18,7 @@ use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
-    routing::{any, get},
+    routing::{any, get, post},
     Router,
 };
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex, RwLock,
     },
 };
 #[cfg(unix)]
@@ -44,7 +44,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
-pub const VERSION: &str = "2.5.4";
+pub const VERSION: &str = "2.5.5";
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB canonical MeshFS CAS chunk size
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +243,8 @@ pub struct S3PrincipalCredential {
     pub secret_key: String,
     pub principal_id: String,
     pub device_id: String,
+    #[serde(default)]
+    pub allowed_bucket: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,7 +305,7 @@ pub fn parse_principals_spec(spec: &str) -> Vec<S3PrincipalCredential> {
         if entry.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = entry.splitn(4, ':').collect();
+        let parts: Vec<&str> = entry.splitn(5, ':').collect();
         if parts.len() >= 2 {
             let ak = parts[0].trim();
             let sk = parts[1].trim();
@@ -322,11 +324,17 @@ pub fn parse_principals_spec(spec: &str) -> Vec<S3PrincipalCredential> {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "s3-client".to_string());
+            let allowed_bucket = parts
+                .get(4)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
             out.push(S3PrincipalCredential {
                 access_key: ak.to_string(),
                 secret_key: sk.to_string(),
                 principal_id: pid,
                 device_id: did,
+                allowed_bucket,
             });
         }
     }
@@ -335,6 +343,14 @@ pub fn parse_principals_spec(spec: &str) -> Vec<S3PrincipalCredential> {
 
 /// Derives an `S3PrincipalContext` **exclusively** from the authenticated `S3PrincipalCredential`.
 /// Never reads `x-meshfs-*` or `x-podmesh-*` headers from the client request.
+fn sanitize_context_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '|' | '\r' | '\n' | '\0'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub fn build_authenticated_s3_principal_context(
     cred: &S3PrincipalCredential,
     headers: &HeaderMap,
@@ -342,7 +358,7 @@ pub fn build_authenticated_s3_principal_context(
     let session_id = headers
         .get("x-amz-security-token")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().to_string())
+        .map(sanitize_context_token)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "s3-session".to_string());
 
@@ -351,7 +367,7 @@ pub fn build_authenticated_s3_principal_context(
         .or_else(|| headers.get("x-real-ip"))
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
+        .map(sanitize_context_token)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
@@ -359,18 +375,19 @@ pub fn build_authenticated_s3_principal_context(
         .get("x-amz-copy-source")
         .and_then(|v| v.to_str().ok())
         .map(|s| {
-            s.split('?')
-                .next()
-                .unwrap_or(s)
-                .trim()
-                .trim_start_matches('/')
-                .to_string()
+            sanitize_context_token(
+                s.split('?')
+                    .next()
+                    .unwrap_or(s)
+                    .trim()
+                    .trim_start_matches('/'),
+            )
         })
         .filter(|s| !s.is_empty());
 
     S3PrincipalContext {
-        principal_id: cred.principal_id.clone(),
-        device_id: cred.device_id.clone(),
+        principal_id: sanitize_context_token(&cred.principal_id),
+        device_id: sanitize_context_token(&cred.device_id),
         session_id,
         source_ip,
         copy_source_inode,
@@ -915,7 +932,90 @@ pub fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> io::Result<(
 pub struct BucketQuota {
     pub bucket: String,
     pub max_bytes: u64,
+    #[serde(default)]
+    pub voicemail_reserve_bytes: u64,
+    #[serde(default)]
+    pub fifo_evict: bool,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BucketUsageSummary {
+    pub total_bytes: u64,
+    pub objects_count: u64,
+    pub recordings_bytes: u64,
+    pub voicemail_bytes: u64,
+    pub conversations_bytes: u64,
+    pub meetings_bytes: u64,
+    pub other_bytes: u64,
+    pub updated_at: String,
+}
+
+pub fn classify_media_category(key: &str) -> &'static str {
+    let k = key.trim_start_matches('/');
+    if k.starts_with("voicemail/") {
+        "voicemail"
+    } else if k.starts_with("recordings/")
+        || k.starts_with("calls/")
+        || k.contains("/recordings/")
+        || k.contains("/calls/")
+    {
+        "recordings"
+    } else if k.starts_with("conversations/")
+        || k.starts_with("chat/")
+        || k.contains("/conversations/")
+        || k.contains("/chat/")
+    {
+        "conversations"
+    } else if k.starts_with("meetings/")
+        || k.starts_with("visio/")
+        || k.starts_with("video/")
+        || k.contains("/meetings/")
+        || k.contains("/visio/")
+    {
+        "meetings"
+    } else {
+        "other"
+    }
+}
+
+pub fn is_voicemail_key(key: &str) -> bool {
+    classify_media_category(key) == "voicemail"
+}
+
+pub fn is_object_pinned(m: &ObjectManifest) -> bool {
+    m.is_worm_locked()
+        || m.user_meta
+            .get("pinned")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+}
+
+fn add_manifest_to_summary(summary: &mut BucketUsageSummary, m: &ObjectManifest) {
+    summary.total_bytes = summary.total_bytes.saturating_add(m.size);
+    summary.objects_count = summary.objects_count.saturating_add(1);
+    match classify_media_category(&m.key) {
+        "voicemail" => summary.voicemail_bytes = summary.voicemail_bytes.saturating_add(m.size),
+        "recordings" => summary.recordings_bytes = summary.recordings_bytes.saturating_add(m.size),
+        "conversations" => {
+            summary.conversations_bytes = summary.conversations_bytes.saturating_add(m.size)
+        }
+        "meetings" => summary.meetings_bytes = summary.meetings_bytes.saturating_add(m.size),
+        _ => summary.other_bytes = summary.other_bytes.saturating_add(m.size),
+    }
+}
+
+fn subtract_manifest_from_summary(summary: &mut BucketUsageSummary, m: &ObjectManifest) {
+    summary.total_bytes = summary.total_bytes.saturating_sub(m.size);
+    summary.objects_count = summary.objects_count.saturating_sub(1);
+    match classify_media_category(&m.key) {
+        "voicemail" => summary.voicemail_bytes = summary.voicemail_bytes.saturating_sub(m.size),
+        "recordings" => summary.recordings_bytes = summary.recordings_bytes.saturating_sub(m.size),
+        "conversations" => {
+            summary.conversations_bytes = summary.conversations_bytes.saturating_sub(m.size)
+        }
+        "meetings" => summary.meetings_bytes = summary.meetings_bytes.saturating_sub(m.size),
+        _ => summary.other_bytes = summary.other_bytes.saturating_sub(m.size),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1017,7 +1117,8 @@ pub struct S3State {
     pub s3_dir: PathBuf,
     pub access_key: String,
     pub secret_key: String,
-    pub principals: HashMap<String, S3PrincipalCredential>,
+    pub principals: Arc<RwLock<HashMap<String, S3PrincipalCredential>>>,
+    pub usage_cache: Arc<Mutex<HashMap<String, BucketUsageSummary>>>,
     pub bind_addr: String,
 }
 
@@ -1061,6 +1162,7 @@ impl S3State {
                     secret_key: secret_key.clone(),
                     principal_id: format!("s3:{}", access_key),
                     device_id: "s3-primary".to_string(),
+                    allowed_bucket: None,
                 },
             );
         }
@@ -1079,6 +1181,18 @@ impl S3State {
         for p in parse_principals_spec(&raw_principals) {
             principals.insert(p.access_key.clone(), p);
         }
+        let persisted_principals = s3_dir.join("principals.json");
+        if persisted_principals.exists() {
+            if let Ok(bytes) = fs::read(&persisted_principals) {
+                if let Ok(saved) = serde_json::from_slice::<Vec<S3PrincipalCredential>>(&bytes) {
+                    for p in saved {
+                        if !p.access_key.is_empty() && !p.secret_key.is_empty() {
+                            principals.insert(p.access_key.clone(), p);
+                        }
+                    }
+                }
+            }
+        }
 
         Ok(Self {
             cas_root: cas_root.to_path_buf(),
@@ -1086,32 +1200,78 @@ impl S3State {
             s3_dir: s3_dir.to_path_buf(),
             access_key,
             secret_key,
-            principals,
+            principals: Arc::new(RwLock::new(principals)),
+            usage_cache: Arc::new(Mutex::new(HashMap::new())),
             bind_addr,
         })
     }
 
     pub fn register_principal(
-        &mut self,
+        &self,
         access_key: &str,
         secret_key: &str,
         principal_id: &str,
         device_id: &str,
     ) {
-        self.principals.insert(
+        if let Ok(mut guard) = self.principals.write() {
+            guard.insert(
+                access_key.to_string(),
+                S3PrincipalCredential {
+                    access_key: access_key.to_string(),
+                    secret_key: secret_key.to_string(),
+                    principal_id: principal_id.to_string(),
+                    device_id: device_id.to_string(),
+                    allowed_bucket: None,
+                },
+            );
+        }
+    }
+
+    pub fn register_scoped_principal(
+        &self,
+        access_key: &str,
+        secret_key: &str,
+        principal_id: &str,
+        device_id: &str,
+        allowed_bucket: Option<String>,
+    ) -> io::Result<()> {
+        let mut guard = self
+            .principals
+            .write()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "principals lock poisoned"))?;
+        guard.insert(
             access_key.to_string(),
             S3PrincipalCredential {
                 access_key: access_key.to_string(),
                 secret_key: secret_key.to_string(),
                 principal_id: principal_id.to_string(),
                 device_id: device_id.to_string(),
+                allowed_bucket,
             },
         );
+        let scoped_vec: Vec<S3PrincipalCredential> = guard
+            .values()
+            .filter(|c| !constant_time_eq(&c.access_key, &self.access_key))
+            .cloned()
+            .collect();
+        let pfile = self.s3_dir.join("principals.json");
+        atomic_write_json(&pfile, &scoped_vec)?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&pfile, fs::Permissions::from_mode(0o600));
+        drop(guard);
+        Ok(())
+    }
+
+    pub fn is_master_operator(&self, cred: &S3PrincipalCredential) -> bool {
+        cred.allowed_bucket.is_none()
+            && !self.access_key.is_empty()
+            && constant_time_eq(&cred.access_key, &self.access_key)
     }
 
     pub fn lookup_principal(&self, access_key: &str) -> Option<S3PrincipalCredential> {
+        let guard = self.principals.read().ok()?;
         let mut matched: Option<S3PrincipalCredential> = None;
-        for cred in self.principals.values() {
+        for cred in guard.values() {
             if constant_time_eq(access_key, &cred.access_key) {
                 matched = Some(cred.clone());
             }
@@ -1123,13 +1283,42 @@ impl S3State {
         self.s3_dir.join("quotas").join(format!("{}.json", bucket))
     }
 
+    pub fn usage_path(&self, bucket: &str) -> PathBuf {
+        self.s3_dir
+            .join("quotas")
+            .join(format!("{}.usage.json", bucket))
+    }
+
     pub fn set_bucket_quota(&self, bucket: &str, max_bytes: u64) -> Result<BucketQuota, String> {
+        let prev = self.get_bucket_quota(bucket);
+        self.set_bucket_quota_policy(
+            bucket,
+            max_bytes,
+            prev.as_ref().map(|p| p.voicemail_reserve_bytes).unwrap_or(0),
+            prev.as_ref().map(|p| p.fifo_evict).unwrap_or(false),
+        )
+    }
+
+    pub fn set_bucket_quota_policy(
+        &self,
+        bucket: &str,
+        max_bytes: u64,
+        voicemail_reserve_bytes: u64,
+        fifo_evict: bool,
+    ) -> Result<BucketQuota, String> {
         if !is_valid_bucket_name(bucket) {
             return Err("InvalidBucketName".to_string());
         }
+        let clamped_reserve = if max_bytes > 0 {
+            voicemail_reserve_bytes.min(max_bytes)
+        } else {
+            voicemail_reserve_bytes
+        };
         let q = BucketQuota {
             bucket: bucket.to_string(),
             max_bytes,
+            voicemail_reserve_bytes: clamped_reserve,
+            fifo_evict,
             updated_at: Utc::now().to_rfc3339(),
         };
         atomic_write_json(&self.quota_path(bucket), &q).map_err(|e| e.to_string())?;
@@ -1142,51 +1331,189 @@ impl S3State {
         serde_json::from_slice(&bytes).ok()
     }
 
-    pub fn bucket_logical_bytes(&self, bucket: &str, exclude_key: Option<&str>) -> u64 {
+    fn scan_bucket_usage_from_disk(&self, bucket: &str) -> BucketUsageSummary {
+        let mut summary = BucketUsageSummary::default();
         let bdir = self.bucket_dir(bucket);
-        let mut total = 0u64;
         if let Ok(entries) = fs::read_dir(bdir) {
             for e in entries.flatten() {
                 if e.path().extension().and_then(|s| s.to_str()) == Some("json") {
                     if let Ok(b) = fs::read(e.path()) {
                         if let Ok(m) = serde_json::from_slice::<ObjectManifest>(&b) {
-                            if exclude_key.is_some_and(|ex| ex == m.key) {
-                                continue;
-                            }
-                            total = total.saturating_add(m.size);
+                            add_manifest_to_summary(&mut summary, &m);
                         }
                     }
                 }
             }
         }
-        total
+        summary.updated_at = Utc::now().to_rfc3339();
+        summary
     }
 
-    pub fn ensure_bucket_quota(
+    fn get_or_init_bucket_usage_locked(
         &self,
+        map: &mut HashMap<String, BucketUsageSummary>,
         bucket: &str,
-        key: &str,
-        new_size: u64,
-    ) -> Result<(), (StatusCode, String)> {
-        if let Some(q) = self.get_bucket_quota(bucket) {
-            if q.max_bytes > 0 {
-                let current = self.bucket_logical_bytes(bucket, Some(key));
-                let projected = current.saturating_add(new_size);
-                if projected > q.max_bytes {
-                    return Err((
-                        StatusCode::INSUFFICIENT_STORAGE,
-                        format!(
-                            "QuotaExceeded: bucket '{}' quota is {} bytes, projected usage is {} bytes",
-                            bucket, q.max_bytes, projected
-                        ),
-                    ));
+    ) -> BucketUsageSummary {
+        if let Some(existing) = map.get(bucket) {
+            return existing.clone();
+        }
+        let scanned = self.scan_bucket_usage_from_disk(bucket);
+        let _ = atomic_write_json(&self.usage_path(bucket), &scanned);
+        map.insert(bucket.to_string(), scanned.clone());
+        scanned
+    }
+
+    pub fn get_bucket_usage(&self, bucket: &str) -> BucketUsageSummary {
+        if let Ok(mut guard) = self.usage_cache.lock() {
+            return self.get_or_init_bucket_usage_locked(&mut guard, bucket);
+        }
+        self.scan_bucket_usage_from_disk(bucket)
+    }
+
+    pub fn bucket_logical_bytes(&self, bucket: &str, exclude_key: Option<&str>) -> u64 {
+        let summary = self.get_bucket_usage(bucket);
+        if let Some(ex_key) = exclude_key {
+            let mpath = self.object_manifest_path(bucket, ex_key);
+            if let Ok(bytes) = fs::read(mpath) {
+                if let Ok(m) = serde_json::from_slice::<ObjectManifest>(&bytes) {
+                    return summary.total_bytes.saturating_sub(m.size);
                 }
             }
         }
-        Ok(())
+        summary.total_bytes
+    }
+
+    fn evict_fifo_candidates_locked(
+        &self,
+        bucket: &str,
+        exclude_key: &str,
+        summary: &mut BucketUsageSummary,
+        base_used: &mut u64,
+        new_size: u64,
+        effective_ceiling: u64,
+    ) {
+        let bdir = self.bucket_dir(bucket);
+        let mut candidates: Vec<(PathBuf, ObjectManifest)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(bdir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    if let Ok(b) = fs::read(&p) {
+                        if let Ok(m) = serde_json::from_slice::<ObjectManifest>(&b) {
+                            if m.key != exclude_key
+                                && !is_voicemail_key(&m.key)
+                                && !is_object_pinned(&m)
+                            {
+                                candidates.push((p, m));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort_by(|a, b| a.1.created_at.cmp(&b.1.created_at));
+        let reclaimable_total: u64 = candidates.iter().map(|(_, m)| m.size).sum();
+        if base_used
+            .saturating_sub(reclaimable_total)
+            .saturating_add(new_size)
+            > effective_ceiling
+        {
+            return; // Feasibility guard: never evict existing media if incoming object still cannot fit
+        }
+        for (p, m) in candidates {
+            if base_used.saturating_add(new_size) <= effective_ceiling {
+                break;
+            }
+            if let Ok(fresh_bytes) = fs::read(&p) {
+                if let Ok(fresh_m) = serde_json::from_slice::<ObjectManifest>(&fresh_bytes) {
+                    if is_object_pinned(&fresh_m) || is_voicemail_key(&fresh_m.key) {
+                        continue;
+                    }
+                    if fs::remove_file(&p).is_ok() {
+                        subtract_manifest_from_summary(summary, &fresh_m);
+                        *base_used = base_used.saturating_sub(fresh_m.size);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Computes the maximum bytes allowed for an incoming upload stream (`PutObject` or `UploadPart`),
+    /// returning `None` when the bucket has no quota (`max_bytes == 0`).
+    pub fn max_ingest_budget_bytes(
+        &self,
+        bucket: &str,
+        key: &str,
+        staged_multipart_bytes: u64,
+    ) -> Option<u64> {
+        let q = self.get_bucket_quota(bucket)?;
+        if q.max_bytes == 0 {
+            return None;
+        }
+        let effective_ceiling = if is_voicemail_key(key) {
+            q.max_bytes
+        } else {
+            q.max_bytes
+                .saturating_sub(q.voicemail_reserve_bytes.min(q.max_bytes))
+        };
+        if q.fifo_evict {
+            Some(effective_ceiling.saturating_sub(staged_multipart_bytes))
+        } else {
+            let current = self.bucket_logical_bytes(bucket, Some(key));
+            Some(
+                effective_ceiling
+                    .saturating_sub(current)
+                    .saturating_sub(staged_multipart_bytes),
+            )
+        }
+    }
+
+    pub fn physical_disk_space(&self) -> (u64, u64, u64) {
+        if let Ok(out) = std::process::Command::new("df")
+            .args(["-B1", "--output=size,used,avail"])
+            .arg(&self.cas_root)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(line) = text.lines().nth(1) {
+                    let nums: Vec<u64> = line
+                        .split_whitespace()
+                        .filter_map(|t| t.parse::<u64>().ok())
+                        .collect();
+                    if nums.len() >= 3 {
+                        return (nums[0], nums[1], nums[2]);
+                    }
+                }
+            }
+        }
+        (0, 0, 0)
     }
 
     pub fn run_universal_cas_gc(&self, grace_seconds: u64, dry_run: bool) -> GcReport {
+        let now = std::time::SystemTime::now();
+        // Sweep abandoned multipart upload sessions older than max(grace_seconds, 24h) BEFORE collecting references
+        if !dry_run {
+            let mpart_ttl = grace_seconds.max(86_400);
+            if let Ok(mp_entries) = fs::read_dir(self.s3_dir.join("multipart")) {
+                for me in mp_entries.flatten() {
+                    let mp_path = me.path();
+                    if mp_path.is_dir() {
+                        let age_secs = fs::metadata(mp_path.join("meta.json"))
+                            .or_else(|_| me.metadata())
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| now.duration_since(t).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        if age_secs >= mpart_ttl {
+                            let _ = fs::remove_dir_all(&mp_path);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut referenced = std::collections::HashSet::new();
         // 1. Scan MeshFS POSIX/Proxmox metadata (`/var/lib/meshfs/meta`)
         collect_cas_hashes_from_dir(&self.cas_root.join("meta"), &mut referenced);
@@ -1195,8 +1522,6 @@ impl S3State {
         collect_cas_hashes_from_dir(&self.s3_dir.join("multipart"), &mut referenced);
         // 3. Scan PMBS datastore if colocated (`/var/lib/pmbs`)
         collect_cas_hashes_from_dir(Path::new("/var/lib/pmbs"), &mut referenced);
-
-        let now = std::time::SystemTime::now();
         let mut scanned_chunks = 0usize;
         let mut deleted_chunks = 0usize;
         let mut reclaimed_bytes = 0u64;
@@ -1434,7 +1759,11 @@ impl S3State {
         Ok((refs, offset, newly_written))
     }
 
-    pub async fn ingest_async_body(&self, body: Body) -> io::Result<(Vec<ChunkRef>, u64, usize)> {
+    pub async fn ingest_async_body_capped(
+        &self,
+        body: Body,
+        max_bytes: Option<u64>,
+    ) -> io::Result<(Vec<ChunkRef>, u64, usize)> {
         let mut stream = body.into_data_stream();
         let mut refs = Vec::new();
         let mut offset = 0u64;
@@ -1444,6 +1773,20 @@ impl S3State {
         while let Some(chunk_res) = stream.next().await {
             let bytes: Bytes =
                 chunk_res.map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            let projected = offset
+                .saturating_add(buf.len() as u64)
+                .saturating_add(bytes.len() as u64);
+            if let Some(limit) = max_bytes {
+                if projected > limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!(
+                            "QuotaExceeded: upload stream ({} bytes) exceeds bucket quota budget ({} bytes)",
+                            projected, limit
+                        ),
+                    ));
+                }
+            }
             let mut slice = bytes.as_ref();
             while !slice.is_empty() {
                 let space = CHUNK_SIZE - buf.len();
@@ -1498,8 +1841,61 @@ impl S3State {
             return Err((StatusCode::NOT_FOUND, "NoSuchBucket".to_string()));
         }
         validate_retain_until(&retain_until)?;
+
+        let mut usage_guard = self.usage_cache.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalError: usage lock poisoned".to_string(),
+            )
+        })?;
+        // Fail-closed WORM check serialized inside the same mutation lock (Astra P1 #4)
         self.ensure_not_worm_locked(bucket, key)?;
-        self.ensure_bucket_quota(bucket, key, total_size)?;
+        let mut summary = self.get_or_init_bucket_usage_locked(&mut usage_guard, bucket);
+        let mpath = self.object_manifest_path(bucket, key);
+        let old_manifest: Option<ObjectManifest> = if mpath.exists() {
+            fs::read(&mpath)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+        } else {
+            None
+        };
+        let mut base_used = match old_manifest {
+            Some(ref old) => summary.total_bytes.saturating_sub(old.size),
+            None => summary.total_bytes,
+        };
+
+        if let Some(q) = self.get_bucket_quota(bucket) {
+            if q.max_bytes > 0 {
+                let effective_ceiling = if is_voicemail_key(key) {
+                    q.max_bytes
+                } else {
+                    q.max_bytes
+                        .saturating_sub(q.voicemail_reserve_bytes.min(q.max_bytes))
+                };
+                if base_used.saturating_add(total_size) > effective_ceiling && q.fifo_evict {
+                    self.evict_fifo_candidates_locked(
+                        bucket,
+                        key,
+                        &mut summary,
+                        &mut base_used,
+                        total_size,
+                        effective_ceiling,
+                    );
+                }
+                let projected = base_used.saturating_add(total_size);
+                if projected > effective_ceiling {
+                    let _ = atomic_write_json(&self.usage_path(bucket), &summary);
+                    usage_guard.insert(bucket.to_string(), summary);
+                    return Err((
+                        StatusCode::INSUFFICIENT_STORAGE,
+                        format!(
+                            "QuotaExceeded: bucket '{}' effective ceiling is {} bytes (max={}, voicemail_reserve={}), projected usage is {} bytes",
+                            bucket, effective_ceiling, q.max_bytes, q.voicemail_reserve_bytes, projected
+                        ),
+                    ));
+                }
+            }
+        }
 
         let merkle_root = compute_merkle_root(&chunks);
         let manifest = ObjectManifest {
@@ -1515,14 +1911,57 @@ impl S3State {
             user_meta,
             chunks,
         };
-        let mpath = self.object_manifest_path(bucket, key);
-        atomic_write_json(&mpath, &manifest).map_err(|e| {
-            (
+        if let Err(e) = atomic_write_json(&mpath, &manifest) {
+            let _ = atomic_write_json(&self.usage_path(bucket), &summary);
+            usage_guard.insert(bucket.to_string(), summary);
+            return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Manifest write failed: {}", e),
+            ));
+        }
+        if let Some(ref old) = old_manifest {
+            subtract_manifest_from_summary(&mut summary, old);
+        }
+        add_manifest_to_summary(&mut summary, &manifest);
+        summary.updated_at = Utc::now().to_rfc3339();
+        let _ = atomic_write_json(&self.usage_path(bucket), &summary);
+        usage_guard.insert(bucket.to_string(), summary);
+        Ok(manifest)
+    }
+
+    pub fn delete_object_manifest(
+        &self,
+        bucket: &str,
+        clean_key: &str,
+    ) -> Result<(), (StatusCode, String)> {
+        let mut usage_guard = self.usage_cache.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalError: usage lock poisoned".to_string(),
             )
         })?;
-        Ok(manifest)
+        self.ensure_not_worm_locked(bucket, clean_key)?;
+        let mut summary = self.get_or_init_bucket_usage_locked(&mut usage_guard, bucket);
+        let mpath = self.object_manifest_path(bucket, clean_key);
+        if !mpath.exists() {
+            return Ok(());
+        }
+        let old_manifest: Option<ObjectManifest> = fs::read(&mpath)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        fs::remove_file(&mpath).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Delete manifest failed: {}", e),
+            )
+        })?;
+        if let Some(ref old) = old_manifest {
+            subtract_manifest_from_summary(&mut summary, old);
+            summary.updated_at = Utc::now().to_rfc3339();
+            let _ = atomic_write_json(&self.usage_path(bucket), &summary);
+            usage_guard.insert(bucket.to_string(), summary);
+        }
+        Ok(())
     }
 
     pub fn put_object(
@@ -1796,6 +2235,7 @@ impl S3State {
                         secret_key: self.secret_key.clone(),
                         principal_id: format!("s3:{}", self.access_key),
                         device_id: "s3-primary".to_string(),
+                        allowed_bucket: None,
                     });
                 }
                 return Err((StatusCode::FORBIDDEN, "SignatureDoesNotMatch"));
@@ -2014,8 +2454,20 @@ async fn metrics_handler(State(state): State<Arc<S3State>>) -> impl IntoResponse
 
 async fn cas_chunk_handler(
     State(state): State<Arc<S3State>>,
+    headers: HeaderMap,
     AxumPath(hash): AxumPath<String>,
 ) -> Response {
+    if !state.secret_key.is_empty() {
+        let bearer_ok = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(|tok| constant_time_eq(tok.trim(), &state.secret_key))
+            .unwrap_or(false);
+        if !bearer_ok {
+            return (StatusCode::UNAUTHORIZED, "Master peer Bearer required").into_response();
+        }
+    }
     let clean = ChunkStore::normalize_id(&hash).to_string();
     if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
         return (StatusCode::BAD_REQUEST, "Invalid chunk hash").into_response();
@@ -2042,14 +2494,22 @@ async fn root_handler(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    if let Err((code, err)) = state.verify_request_auth(&method, &uri, &headers, &query) {
-        return s3_error_xml(code, err, "Authentication failed");
-    }
+    let authed_principal =
+        match state.verify_request_auth_principal(&method, &uri, &headers, &query) {
+            Ok(p) => p,
+            Err((code, err)) => return s3_error_xml(code, err, "Authentication failed"),
+        };
     let mut buckets = Vec::new();
     if let Ok(entries) = fs::read_dir(state.s3_dir.join("buckets")) {
         for e in entries.flatten() {
             if e.path().is_dir() {
-                buckets.push(e.file_name().to_string_lossy().to_string());
+                let name = e.file_name().to_string_lossy().to_string();
+                if let Some(ref allowed) = authed_principal.allowed_bucket {
+                    if &name != allowed {
+                        continue;
+                    }
+                }
+                buckets.push(name);
             }
         }
     }
@@ -2076,6 +2536,212 @@ async fn root_handler(
     (StatusCode::OK, [("content-type", "application/xml")], xml).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct ProvisionTenantBucketRequest {
+    bucket: String,
+    #[serde(default)]
+    max_bytes: u64,
+    #[serde(default)]
+    voicemail_reserve_bytes: u64,
+    #[serde(default)]
+    fifo_evict: bool,
+    access_key: Option<String>,
+    secret_key: Option<String>,
+    principal_id: Option<String>,
+}
+
+async fn admin_quota_summary_handler(
+    State(state): State<Arc<S3State>>,
+    method: Method,
+    uri: Uri,
+    mut headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    strip_untrusted_meshfs_headers(&mut headers);
+    let authed_principal =
+        match state.verify_request_auth_principal(&method, &uri, &headers, &query) {
+            Ok(p) => p,
+            Err((code, err)) => {
+                return (
+                    code,
+                    axum::Json(serde_json::json!({"ok": false, "error": err})),
+                )
+                    .into_response()
+            }
+        };
+    if !state.is_master_operator(&authed_principal) {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({"ok": false, "error": "MasterOperatorRequired"})),
+        )
+            .into_response();
+    }
+    let mut bucket_names = Vec::new();
+    if let Ok(entries) = fs::read_dir(state.s3_dir.join("buckets")) {
+        for e in entries.flatten() {
+            if e.path().is_dir() {
+                bucket_names.push(e.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    bucket_names.sort();
+
+    let mut total_provisioned_quota_bytes = 0u64;
+    let mut total_logical_used_bytes = 0u64;
+    let mut buckets_out = Vec::new();
+    for b in bucket_names {
+        let q = state.get_bucket_quota(&b);
+        let u = state.get_bucket_usage(&b);
+        let max_b = q.as_ref().map(|x| x.max_bytes).unwrap_or(0);
+        total_provisioned_quota_bytes = total_provisioned_quota_bytes.saturating_add(max_b);
+        total_logical_used_bytes = total_logical_used_bytes.saturating_add(u.total_bytes);
+        buckets_out.push(serde_json::json!({
+            "bucket": b,
+            "quota": q,
+            "usage": u,
+        }));
+    }
+    let (phys_total, phys_used, phys_avail) = state.physical_disk_space();
+    let phys_used_pct = if phys_total > 0 {
+        (phys_used as f64 / phys_total as f64) * 100.0
+    } else {
+        0.0
+    };
+    let overcommit_ratio = if phys_total > 0 {
+        total_provisioned_quota_bytes as f64 / phys_total as f64
+    } else {
+        0.0
+    };
+    axum::Json(serde_json::json!({
+        "ok": true,
+        "physical": {
+            "total_bytes": phys_total,
+            "used_bytes": phys_used,
+            "avail_bytes": phys_avail,
+            "used_percent": phys_used_pct,
+            "alert_75pct": phys_used_pct >= 75.0,
+        },
+        "total_provisioned_quota_bytes": total_provisioned_quota_bytes,
+        "total_logical_used_bytes": total_logical_used_bytes,
+        "overcommit_ratio": overcommit_ratio,
+        "buckets": buckets_out,
+    }))
+    .into_response()
+}
+
+async fn admin_provision_tenant_handler(
+    State(state): State<Arc<S3State>>,
+    method: Method,
+    uri: Uri,
+    mut headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    axum::Json(req): axum::Json<ProvisionTenantBucketRequest>,
+) -> Response {
+    strip_untrusted_meshfs_headers(&mut headers);
+    let authed_principal =
+        match state.verify_request_auth_principal(&method, &uri, &headers, &query) {
+            Ok(p) => p,
+            Err((code, err)) => {
+                return (
+                    code,
+                    axum::Json(serde_json::json!({"ok": false, "error": err})),
+                )
+                    .into_response()
+            }
+        };
+    if !state.is_master_operator(&authed_principal) {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({"ok": false, "error": "MasterOperatorRequired"})),
+        )
+            .into_response();
+    }
+    let bdir = match state.checked_bucket_dir(&req.bucket) {
+        Ok(d) => d,
+        Err((code, err)) => {
+            return (
+                code,
+                axum::Json(serde_json::json!({"ok": false, "error": err})),
+            )
+                .into_response()
+        }
+    };
+    if let Err(e) = fs::create_dir_all(&bdir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+        )
+            .into_response();
+    }
+    let quota = match state.set_bucket_quota_policy(
+        &req.bucket,
+        req.max_bytes,
+        req.voicemail_reserve_bytes,
+        req.fifo_evict,
+    ) {
+        Ok(q) => q,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({"ok": false, "error": e})),
+            )
+                .into_response()
+        }
+    };
+
+    let mut issued_ak = None;
+    if let (Some(ak), Some(sk)) = (req.access_key.as_deref(), req.secret_key.as_deref()) {
+        let ak_trim = ak.trim();
+        let sk_trim = sk.trim();
+        if !ak_trim.is_empty() && !sk_trim.is_empty() {
+            if constant_time_eq(ak_trim, &state.access_key) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({"ok": false, "error": "CannotOverrideMasterKey"})),
+                )
+                    .into_response();
+            }
+            if let Some(existing) = state.lookup_principal(ak_trim) {
+                if existing.allowed_bucket.as_deref() != Some(req.bucket.as_str()) {
+                    return (
+                        StatusCode::CONFLICT,
+                        axum::Json(serde_json::json!({"ok": false, "error": "AccessKeyBoundToOtherBucket"})),
+                    )
+                        .into_response();
+                }
+            }
+            let pid = req
+                .principal_id
+                .clone()
+                .unwrap_or_else(|| format!("tenant:{}", req.bucket));
+            if let Err(e) = state.register_scoped_principal(
+                ak_trim,
+                sk_trim,
+                &pid,
+                "vox-cell",
+                Some(req.bucket.clone()),
+            ) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({"ok": false, "error": e.to_string()})),
+                )
+                    .into_response();
+            }
+            issued_ak = Some(ak_trim.to_string());
+        }
+    }
+
+    let usage = state.get_bucket_usage(&req.bucket);
+    axum::Json(serde_json::json!({
+        "ok": true,
+        "bucket": req.bucket,
+        "scoped_access_key": issued_ak,
+        "quota": quota,
+        "usage": usage,
+    }))
+    .into_response()
+}
+
 async fn bucket_handler(
     State(state): State<Arc<S3State>>,
     AxumPath(bucket): AxumPath<String>,
@@ -2090,12 +2756,28 @@ async fn bucket_handler(
             Ok(p) => p,
             Err((code, err)) => return s3_error_xml(code, err, "Authentication failed"),
         };
+    if let Some(ref allowed) = authed_principal.allowed_bucket {
+        if allowed != &bucket {
+            return s3_error_xml(
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Credential is strictly scoped to its assigned tenant bucket",
+            );
+        }
+    }
     let bdir = match state.checked_bucket_dir(&bucket) {
         Ok(d) => d,
         Err((code, err)) => return s3_error_xml(code, err, "Invalid bucket name"),
     };
     match method {
         Method::PUT => {
+            if authed_principal.allowed_bucket.is_some() {
+                return s3_error_xml(
+                    StatusCode::FORBIDDEN,
+                    "AccessDenied",
+                    "Scoped tenant credentials cannot create buckets",
+                );
+            }
             if let Err(e) = fs::create_dir_all(&bdir) {
                 return s3_error_xml(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2118,6 +2800,13 @@ async fn bucket_handler(
             }
         }
         Method::DELETE => {
+            if authed_principal.allowed_bucket.is_some() {
+                return s3_error_xml(
+                    StatusCode::FORBIDDEN,
+                    "AccessDenied",
+                    "Scoped tenant credentials cannot delete buckets",
+                );
+            }
             if !bdir.exists() {
                 return s3_error_xml(StatusCode::NOT_FOUND, "NoSuchBucket", "Bucket not found");
             }
@@ -2132,11 +2821,27 @@ async fn bucket_handler(
                 );
             }
             let _ = fs::remove_dir(&bdir);
+            let _ = fs::remove_file(state.quota_path(&bucket));
+            let _ = fs::remove_file(state.usage_path(&bucket));
+            if let Ok(mut g) = state.usage_cache.lock() {
+                g.remove(&bucket);
+            }
             StatusCode::NO_CONTENT.into_response()
         }
         Method::GET => {
             if !bdir.exists() {
                 return s3_error_xml(StatusCode::NOT_FOUND, "NoSuchBucket", "Bucket not found");
+            }
+            if query.contains_key("quota-usage") || query.contains_key("quota") {
+                let q = state.get_bucket_quota(&bucket);
+                let u = state.get_bucket_usage(&bucket);
+                return axum::Json(serde_json::json!({
+                    "status": "ok",
+                    "bucket": bucket,
+                    "quota": q,
+                    "usage": u,
+                }))
+                .into_response();
             }
             let prefix = query.get("prefix").cloned().unwrap_or_default();
             let mut objects = Vec::new();
@@ -2208,6 +2913,15 @@ async fn object_handler(
             Ok(p) => p,
             Err((code, err)) => return s3_error_xml(code, err, "Authentication failed"),
         };
+    if let Some(ref allowed) = authed_principal.allowed_bucket {
+        if allowed != &bucket {
+            return s3_error_xml(
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Credential is strictly scoped to its assigned tenant bucket",
+            );
+        }
+    }
     let bdir = match state.checked_bucket_dir(&bucket) {
         Ok(d) => d,
         Err((code, err)) => return s3_error_xml(code, err, "Invalid bucket name"),
@@ -2217,6 +2931,19 @@ async fn object_handler(
         return s3_error_xml(StatusCode::BAD_REQUEST, "InvalidKey", "Object key is empty");
     }
     let principal_ctx = build_authenticated_s3_principal_context(&authed_principal, &headers);
+    if let (Some(ref allowed), Some(ref copy_src)) = (
+        &authed_principal.allowed_bucket,
+        &principal_ctx.copy_source_inode,
+    ) {
+        let src_bucket = copy_src.split('/').next().unwrap_or("");
+        if src_bucket != allowed {
+            return s3_error_xml(
+                StatusCode::FORBIDDEN,
+                "AccessDenied",
+                "Scoped tenant credentials cannot reference cross-bucket x-amz-copy-source",
+            );
+        }
+    }
     let s3_acl_op = match method {
         Method::GET | Method::HEAD => S3AclOp::Read,
         Method::DELETE => S3AclOp::Delete,
@@ -2380,12 +3107,6 @@ async fn object_handler(
                         running_offset += c.size as u64;
                     }
                 }
-                let merkle_root = compute_merkle_root(&combined_chunks);
-                if let Err((code, msg)) =
-                    state.ensure_bucket_quota(&bucket, &clean_key, running_offset)
-                {
-                    return s3_error_xml(code, "QuotaExceeded", &msg);
-                }
                 let mut mpart_user_meta = BTreeMap::new();
                 mpart_user_meta.insert(
                     "meshfs-principal-id".to_string(),
@@ -2403,25 +3124,28 @@ async fn object_handler(
                     mpart_user_meta
                         .insert("meshfs-copy-source-inode".to_string(), copy_src.clone());
                 }
-                let manifest = ObjectManifest {
-                    bucket: bucket.clone(),
-                    key: clean_key.clone(),
-                    size: running_offset,
-                    etag: merkle_root.clone(),
-                    merkle_root: merkle_root.clone(),
-                    content_type: "application/octet-stream".to_string(),
-                    created_at: Utc::now().to_rfc3339(),
-                    retain_until: meta.retain_until,
-                    lock_mode: meta.lock_mode,
-                    user_meta: mpart_user_meta,
-                    chunks: combined_chunks,
+                let manifest = match state.finalize_manifest(
+                    &bucket,
+                    &clean_key,
+                    combined_chunks,
+                    running_offset,
+                    "application/octet-stream".to_string(),
+                    meta.retain_until,
+                    meta.lock_mode,
+                    mpart_user_meta,
+                ) {
+                    Ok(m) => m,
+                    Err((code, msg)) => {
+                        let err_code = if code == StatusCode::INSUFFICIENT_STORAGE {
+                            "QuotaExceeded"
+                        } else if code == StatusCode::FORBIDDEN {
+                            "ObjectLocked"
+                        } else {
+                            map_storage_error_to_s3(&msg).1
+                        };
+                        return s3_error_xml(code, err_code, &msg);
+                    }
                 };
-                let target_manifest = state.object_manifest_path(&bucket, &clean_key);
-                if let Err(e) = atomic_write_json(&target_manifest, &manifest) {
-                    let msg = e.to_string();
-                    let (code, err_code) = map_storage_error_to_s3(&msg);
-                    return s3_error_xml(code, err_code, &msg);
-                }
                 let _ = fs::remove_dir_all(&mdir);
                 let xml = format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Location>/{}/{}</Location><Bucket>{}</Bucket><Key>{}</Key><ETag>\"{}\"</ETag></CompleteMultipartUploadResult>",
@@ -2429,13 +3153,13 @@ async fn object_handler(
                     xml_escape(&clean_key),
                     xml_escape(&bucket),
                     xml_escape(&clean_key),
-                    xml_escape(&merkle_root)
+                    xml_escape(&manifest.merkle_root)
                 );
                 return (
                     StatusCode::OK,
                     [
                         ("content-type", "application/xml"),
-                        ("x-podmesh-cas-merkle-root", merkle_root.as_str()),
+                        ("x-podmesh-cas-merkle-root", manifest.merkle_root.as_str()),
                         ("x-meshfs-principal-id", principal_ctx.principal_id.as_str()),
                     ],
                     xml,
@@ -2495,14 +3219,52 @@ async fn object_handler(
                         "Multipart uploadId does not match target bucket/key",
                     );
                 }
-                let (chunks, total_size, _) = match state.ingest_async_body(body).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let msg = e.to_string();
-                        let (code, err_code) = map_storage_error_to_s3(&msg);
-                        return s3_error_xml(code, err_code, &msg);
+                let current_part_fname = format!("part-{:05}.json", part_number);
+                let mut staged_bytes = 0u64;
+                if let Ok(entries) = fs::read_dir(&mdir) {
+                    for e in entries.flatten() {
+                        let fname = e.file_name().to_string_lossy().to_string();
+                        if fname.starts_with("part-")
+                            && fname.ends_with(".json")
+                            && fname != current_part_fname
+                        {
+                            if let Ok(b) = fs::read(e.path()) {
+                                if let Ok(pm) = serde_json::from_slice::<MultipartPartManifest>(&b)
+                                {
+                                    staged_bytes = staged_bytes.saturating_add(pm.size);
+                                }
+                            }
+                        }
                     }
-                };
+                }
+                let max_budget = state.max_ingest_budget_bytes(&bucket, &clean_key, staged_bytes);
+                if let (Some(limit), Some(cl)) = (
+                    max_budget,
+                    headers
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok()),
+                ) {
+                    if cl > limit {
+                        return s3_error_xml(
+                            StatusCode::INSUFFICIENT_STORAGE,
+                            "QuotaExceeded",
+                            &format!(
+                                "QuotaExceeded: part Content-Length ({} bytes) exceeds remaining bucket quota budget ({} bytes)",
+                                cl, limit
+                            ),
+                        );
+                    }
+                }
+                let (chunks, total_size, _) =
+                    match state.ingest_async_body_capped(body, max_budget).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let (code, err_code) = map_storage_error_to_s3(&msg);
+                            return s3_error_xml(code, err_code, &msg);
+                        }
+                    };
                 let part_etag = compute_merkle_root(&chunks);
                 let part_manifest = MultipartPartManifest {
                     part_number,
@@ -2577,14 +3339,34 @@ async fn object_handler(
                 user_meta.insert("meshfs-copy-source-inode".to_string(), copy_src.clone());
             }
 
-            let (chunks, total_size, new_chunks) = match state.ingest_async_body(body).await {
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = e.to_string();
-                    let (code, err_code) = map_storage_error_to_s3(&msg);
-                    return s3_error_xml(code, err_code, &msg);
+            let max_budget = state.max_ingest_budget_bytes(&bucket, &clean_key, 0);
+            if let (Some(limit), Some(cl)) = (
+                max_budget,
+                headers
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                if cl > limit {
+                    return s3_error_xml(
+                        StatusCode::INSUFFICIENT_STORAGE,
+                        "QuotaExceeded",
+                        &format!(
+                            "QuotaExceeded: Content-Length ({} bytes) exceeds remaining bucket quota budget ({} bytes)",
+                            cl, limit
+                        ),
+                    );
                 }
-            };
+            }
+            let (chunks, total_size, new_chunks) =
+                match state.ingest_async_body_capped(body, max_budget).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let (code, err_code) = map_storage_error_to_s3(&msg);
+                        return s3_error_xml(code, err_code, &msg);
+                    }
+                };
 
             // Optional end-to-end Sentinel forwarding (`MESHFS_SENTINEL_URL`) with fail-closed `blake3::keyed_hash` signing
             if let Ok(sentinel_url) = std::env::var("MESHFS_SENTINEL_URL") {
@@ -2874,11 +3656,7 @@ async fn object_handler(
                 return StatusCode::NO_CONTENT.into_response();
             }
 
-            let mpath = state.object_manifest_path(&bucket, &clean_key);
-            if !mpath.exists() {
-                return StatusCode::NO_CONTENT.into_response();
-            }
-            if let Err((code, msg)) = state.ensure_not_worm_locked(&bucket, &clean_key) {
+            if let Err((code, msg)) = state.delete_object_manifest(&bucket, &clean_key) {
                 let err_code = if code == StatusCode::FORBIDDEN {
                     "ObjectLocked"
                 } else {
@@ -2886,7 +3664,6 @@ async fn object_handler(
                 };
                 return s3_error_xml(code, err_code, &msg);
             }
-            let _ = fs::remove_file(&mpath);
             StatusCode::NO_CONTENT.into_response()
         }
 
@@ -2908,6 +3685,10 @@ pub struct UdsRequest {
     pub grace_seconds: Option<u64>,
     pub dry_run: Option<bool>,
     pub max_bytes: Option<u64>,
+    #[serde(default)]
+    pub voicemail_reserve_bytes: Option<u64>,
+    #[serde(default)]
+    pub fifo_evict: Option<bool>,
 }
 
 #[cfg(unix)]
@@ -2965,7 +3746,14 @@ async fn handle_uds_client(stream: UnixStream, state: Arc<S3State>) {
             "quota.set" => {
                 let b = req.bucket.unwrap_or_default();
                 let max_b = req.max_bytes.unwrap_or(0);
-                match state.set_bucket_quota(&b, max_b) {
+                let prev = state.get_bucket_quota(&b);
+                let vm_res = req
+                    .voicemail_reserve_bytes
+                    .unwrap_or_else(|| prev.as_ref().map(|p| p.voicemail_reserve_bytes).unwrap_or(0));
+                let fifo = req
+                    .fifo_evict
+                    .unwrap_or_else(|| prev.as_ref().map(|p| p.fifo_evict).unwrap_or(false));
+                match state.set_bucket_quota_policy(&b, max_b, vm_res, fifo) {
                     Ok(q) => serde_json::json!({
                         "status": "ok",
                         "quota": q,
@@ -2978,13 +3766,16 @@ async fn handle_uds_client(stream: UnixStream, state: Arc<S3State>) {
             }
             "quota.get" => {
                 let b = req.bucket.unwrap_or_default();
-                let used = state.bucket_logical_bytes(&b, None);
+                let usage = state.get_bucket_usage(&b);
                 let q = state.get_bucket_quota(&b);
                 serde_json::json!({
                     "status": "ok",
                     "bucket": b,
-                    "logical_used_bytes": used,
-                    "max_bytes": q.map(|x| x.max_bytes).unwrap_or(0),
+                    "logical_used_bytes": usage.total_bytes,
+                    "max_bytes": q.as_ref().map(|x| x.max_bytes).unwrap_or(0),
+                    "voicemail_reserve_bytes": q.as_ref().map(|x| x.voicemail_reserve_bytes).unwrap_or(0),
+                    "fifo_evict": q.as_ref().map(|x| x.fifo_evict).unwrap_or(false),
+                    "usage": usage,
                 })
             }
             "presign" => {
@@ -3098,8 +3889,14 @@ enum QuotaCommands {
         bucket: String,
         #[arg(long)]
         max_bytes: u64,
+        /// Optional bytes reserved exclusively for `voicemail/` keys
+        #[arg(long)]
+        voicemail_reserve_bytes: Option<u64>,
+        /// Optional FIFO auto-eviction of oldest non-pinned non-voicemail objects when quota is reached
+        #[arg(long)]
+        fifo_evict: Option<bool>,
     },
-    /// Get current logical usage and quota for a bucket
+    /// Get current logical usage breakdown and quota for a bucket
     Get {
         bucket: String,
     },
@@ -3255,6 +4052,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/healthz", get(healthz_handler))
                 .route("/metrics", get(metrics_handler))
                 .route("/cas/chunk/:hash", get(cas_chunk_handler))
+                .route("/_meshfs/admin/quota", get(admin_quota_summary_handler))
+                .route(
+                    "/_meshfs/admin/provision-tenant",
+                    post(admin_provision_tenant_handler),
+                )
                 .route("/", get(root_handler))
                 .route("/:bucket", any(bucket_handler))
                 .route("/:bucket/*key", any(object_handler))
@@ -3332,8 +4134,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 peers,
             )?;
             match action {
-                QuotaCommands::Set { bucket, max_bytes } => {
-                    let q = state.set_bucket_quota(&bucket, max_bytes)?;
+                QuotaCommands::Set {
+                    bucket,
+                    max_bytes,
+                    voicemail_reserve_bytes,
+                    fifo_evict,
+                } => {
+                    let prev = state.get_bucket_quota(&bucket);
+                    let vm_res = voicemail_reserve_bytes.unwrap_or_else(|| {
+                        prev.as_ref().map(|p| p.voicemail_reserve_bytes).unwrap_or(0)
+                    });
+                    let fifo = fifo_evict
+                        .unwrap_or_else(|| prev.as_ref().map(|p| p.fifo_evict).unwrap_or(false));
+                    let q = state.set_bucket_quota_policy(&bucket, max_bytes, vm_res, fifo)?;
                     println!(
                         "{}",
                         serde_json::json!({
@@ -3341,20 +4154,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "action": "quota.set",
                             "bucket": q.bucket,
                             "max_bytes": q.max_bytes,
+                            "voicemail_reserve_bytes": q.voicemail_reserve_bytes,
+                            "fifo_evict": q.fifo_evict,
                             "updated_at": q.updated_at,
                         })
                     );
                 }
                 QuotaCommands::Get { bucket } => {
-                    let used = state.bucket_logical_bytes(&bucket, None);
+                    let usage = state.get_bucket_usage(&bucket);
                     let q = state.get_bucket_quota(&bucket);
                     println!(
                         "{}",
                         serde_json::json!({
                             "status": "ok",
                             "bucket": bucket,
-                            "logical_used_bytes": used,
-                            "max_bytes": q.map(|x| x.max_bytes).unwrap_or(0),
+                            "logical_used_bytes": usage.total_bytes,
+                            "max_bytes": q.as_ref().map(|x| x.max_bytes).unwrap_or(0),
+                            "voicemail_reserve_bytes": q.as_ref().map(|x| x.voicemail_reserve_bytes).unwrap_or(0),
+                            "fifo_evict": q.as_ref().map(|x| x.fifo_evict).unwrap_or(false),
+                            "usage": usage,
                         })
                     );
                 }
@@ -3787,7 +4605,7 @@ mod tests {
     fn test_sigv4_multi_principal_strips_forged_headers_and_signs_hmac_context() {
         let tmp = std::env::temp_dir().join(format!("meshfs_s3_test_p252_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let mut state = S3State::new(
+        let state = S3State::new(
             &tmp.join("cas"),
             &tmp.join("s3"),
             "AKIAADMIN".to_string(),
@@ -3877,5 +4695,170 @@ mod tests {
         let (code3, s3_err3) = map_storage_error_to_s3("unexpected socket reset");
         assert_eq!(code3, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(s3_err3, "InternalError");
+    }
+
+    #[test]
+    fn test_smart_vox_quota_categories_voicemail_reserve_fifo_and_bucket_scope() {
+        let tmp =
+            std::env::temp_dir().join(format!("meshfs_s3_vox_quota_255_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let state = S3State::new(
+            &tmp.join("cas"),
+            &tmp.join("s3"),
+            "AKIAMASTEROP".to_string(),
+            "master-secret-key".to_string(),
+            "127.0.0.1:9000".to_string(),
+        )
+        .unwrap();
+
+        fs::create_dir_all(state.bucket_dir("vox-tenant1")).unwrap();
+        // 1000 bytes max, 200 bytes vital voicemail reserve -> non-voicemail ceiling = 800 bytes
+        state
+            .set_bucket_quota_policy("vox-tenant1", 1000, 200, false)
+            .unwrap();
+
+        // 1. Write 400-byte call recording (pinned) + 350-byte meeting video -> 750 bytes (<= 800 OK)
+        let mut pinned_meta = BTreeMap::new();
+        pinned_meta.insert("pinned".to_string(), "true".to_string());
+        state
+            .put_object(
+                "vox-tenant1",
+                "recordings/2026/11/call-01.wav",
+                &vec![0x11u8; 400],
+                "audio/wav".to_string(),
+                None,
+                None,
+                pinned_meta,
+            )
+            .unwrap();
+        state
+            .put_object(
+                "vox-tenant1",
+                "meetings/room-a/rec-01.webm",
+                &vec![0x22u8; 350],
+                "video/webm".to_string(),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap();
+
+        let u1 = state.get_bucket_usage("vox-tenant1");
+        assert_eq!(u1.total_bytes, 750);
+        assert_eq!(u1.recordings_bytes, 400);
+        assert_eq!(u1.meetings_bytes, 350);
+        assert_eq!(u1.voicemail_bytes, 0);
+
+        // 2. Writing another 100-byte meeting video hits the 800-byte non-voicemail ceiling -> 507!
+        let err_meet = state
+            .put_object(
+                "vox-tenant1",
+                "meetings/room-a/rec-02.webm",
+                &vec![0x33u8; 100],
+                "video/webm".to_string(),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err_meet.0, StatusCode::INSUFFICIENT_STORAGE);
+
+        // 3. Urgent 200-byte voicemail STILL SUCCEEDS using the vital voicemail reserve (750 + 200 = 950 <= 1000)!
+        state
+            .put_object(
+                "vox-tenant1",
+                "voicemail/101/msg-urgent.wav",
+                &vec![0x44u8; 200],
+                "audio/wav".to_string(),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap();
+        let u2 = state.get_bucket_usage("vox-tenant1");
+        assert_eq!(u2.total_bytes, 950);
+        assert_eq!(u2.voicemail_bytes, 200);
+
+        // 4. Enable FIFO rotation: writing a 150-byte recording needs total <= 800.
+        // Pinned `call-01.wav` (400B) and `voicemail/101/msg-urgent.wav` (200B) MUST be preserved;
+        // unpinned `meetings/room-a/rec-01.webm` (350B) is evicted -> 950 - 350 = 600 + 150 = 750 <= 800!
+        state
+            .set_bucket_quota_policy("vox-tenant1", 1000, 200, true)
+            .unwrap();
+        state
+            .put_object(
+                "vox-tenant1",
+                "recordings/2026/11/call-02.wav",
+                &vec![0x55u8; 150],
+                "audio/wav".to_string(),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap();
+        let u3 = state.get_bucket_usage("vox-tenant1");
+        assert_eq!(u3.total_bytes, 750);
+        assert_eq!(u3.recordings_bytes, 550);
+        assert_eq!(u3.voicemail_bytes, 200);
+        assert_eq!(u3.meetings_bytes, 0);
+        assert!(state
+            .object_manifest_path("vox-tenant1", "recordings/2026/11/call-01.wav")
+            .exists());
+        assert!(state
+            .object_manifest_path("vox-tenant1", "voicemail/101/msg-urgent.wav")
+            .exists());
+        assert!(!state
+            .object_manifest_path("vox-tenant1", "meetings/room-a/rec-01.webm")
+            .exists());
+
+        // 4b. Oversized single PUT (900B > 800B ceiling) MUST fail 507 WITHOUT evicting existing unpinned recordings!
+        let err_oversize = state
+            .put_object(
+                "vox-tenant1",
+                "meetings/room-a/too-huge.webm",
+                &vec![0x66u8; 900],
+                "video/webm".to_string(),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err_oversize.0, StatusCode::INSUFFICIENT_STORAGE);
+        assert!(state
+            .object_manifest_path("vox-tenant1", "recordings/2026/11/call-02.wav")
+            .exists());
+        assert_eq!(state.get_bucket_usage("vox-tenant1").total_bytes, 750);
+
+        // 4c. Path prefix spoofing (`recordings/voicemail/x.wav`) MUST NOT tap the voicemail reserve
+        assert_eq!(
+            classify_media_category("recordings/voicemail/spoof.wav"),
+            "recordings"
+        );
+        assert!(is_voicemail_key("voicemail/101/msg.wav"));
+        assert!(!is_voicemail_key("recordings/voicemail/spoof.wav"));
+
+        // 5. Verify dynamic scoped principal persistence (`principals.json`)
+        state
+            .register_scoped_principal(
+                "AKIATENANT1",
+                "tenant1-secret",
+                "tenant:vox-tenant1",
+                "vox-cell",
+                Some("vox-tenant1".to_string()),
+            )
+            .unwrap();
+        let reloaded = S3State::new(
+            &tmp.join("cas"),
+            &tmp.join("s3"),
+            "AKIAMASTEROP".to_string(),
+            "master-secret-key".to_string(),
+            "127.0.0.1:9000".to_string(),
+        )
+        .unwrap();
+        let cred = reloaded.lookup_principal("AKIATENANT1").unwrap();
+        assert_eq!(cred.allowed_bucket.as_deref(), Some("vox-tenant1"));
+        assert!(!reloaded.is_master_operator(&cred));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
