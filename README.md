@@ -50,3 +50,15 @@ sudo apt install -y podmesh-meshfs podmesh-meshfs-s3
 - `packaging/build-deb-meshfs-s3.sh` — Reproducible Debian 13 `.deb` builder (`podmesh-meshfs-s3_2.5.6_amd64.deb`).
 - `AI_INSTALL_AND_CONFIG.md` — 100% headless AI-First installation and configuration specification.
 - `INTENT.md`, `LAW.md`, `LINEAGE.md`, `AGENTS.md`, `DEDICATION.md`, `LICENSE`.
+
+## Work with Xavier de Poorter
+
+I design and build infrastructure, custom applications and SaaS products. If you’re starting a project or need help with an existing system, email me directly at [xavier@xavdp.pro](mailto:xavier@xavdp.pro). A few lines about what you want to build or improve are enough. [Explore my work](https://xavdp.pro/).
+
+---
+
+## Support
+
+If you find this project useful and would like to support its development, you can buy me a coffee:
+
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-support-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/xavdp)
