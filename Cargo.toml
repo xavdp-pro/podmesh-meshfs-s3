@@ -1,6 +1,6 @@
 [package]
 name = "meshfs-s3"
-version = "2.5.5"
+version = "2.5.6"
 edition = "2021"
 authors = ["Xavier de Poorter <xavier@xavdp.pro>", "PodMesh Team"]
 description = "Sovereign S3-Compatible Object Storage Gateway backed by MeshFS 4 MiB BLAKE3 CAS (v2.5.1)"

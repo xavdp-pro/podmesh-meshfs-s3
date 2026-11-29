@@ -44,7 +44,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
-pub const VERSION: &str = "2.5.5";
+pub const VERSION: &str = "2.5.6";
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB canonical MeshFS CAS chunk size
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -936,7 +936,28 @@ pub struct BucketQuota {
     pub voicemail_reserve_bytes: u64,
     #[serde(default)]
     pub fifo_evict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountQuota {
+    pub account_id: String,
+    pub max_bytes: u64,
+    #[serde(default)]
+    pub voicemail_reserve_bytes: u64,
+    #[serde(default)]
+    pub fifo_evict: bool,
+    pub updated_at: String,
+}
+
+pub fn is_valid_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1150,6 +1171,7 @@ impl S3State {
         fs::create_dir_all(s3_dir.join("buckets"))?;
         fs::create_dir_all(s3_dir.join("multipart"))?;
         fs::create_dir_all(s3_dir.join("quotas"))?;
+        fs::create_dir_all(s3_dir.join("account-quotas"))?;
         #[cfg(unix)]
         let _ = fs::set_permissions(s3_dir, fs::Permissions::from_mode(0o700));
 
@@ -1283,10 +1305,104 @@ impl S3State {
         self.s3_dir.join("quotas").join(format!("{}.json", bucket))
     }
 
+    pub fn account_quota_path(&self, account_id: &str) -> PathBuf {
+        self.s3_dir
+            .join("account-quotas")
+            .join(format!("{}.json", account_id))
+    }
+
     pub fn usage_path(&self, bucket: &str) -> PathBuf {
         self.s3_dir
             .join("quotas")
             .join(format!("{}.usage.json", bucket))
+    }
+
+    pub fn set_account_quota_policy(
+        &self,
+        account_id: &str,
+        max_bytes: u64,
+        voicemail_reserve_bytes: u64,
+        fifo_evict: bool,
+    ) -> Result<AccountQuota, String> {
+        if !is_valid_account_id(account_id) {
+            return Err("InvalidAccountId".to_string());
+        }
+        let clamped_reserve = if max_bytes > 0 {
+            voicemail_reserve_bytes.min(max_bytes)
+        } else {
+            voicemail_reserve_bytes
+        };
+        let aq = AccountQuota {
+            account_id: account_id.to_string(),
+            max_bytes,
+            voicemail_reserve_bytes: clamped_reserve,
+            fifo_evict,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        atomic_write_json(&self.account_quota_path(account_id), &aq).map_err(|e| e.to_string())?;
+        Ok(aq)
+    }
+
+    pub fn get_account_quota(&self, account_id: &str) -> Option<AccountQuota> {
+        if !is_valid_account_id(account_id) {
+            return None;
+        }
+        let bytes = fs::read(self.account_quota_path(account_id)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn list_account_buckets(&self, account_id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if !is_valid_account_id(account_id) {
+            return out;
+        }
+        if let Ok(entries) = fs::read_dir(self.s3_dir.join("quotas")) {
+            for e in entries.flatten() {
+                let fname = e.file_name().to_string_lossy().to_string();
+                if !fname.ends_with(".json") || fname.ends_with(".usage.json") {
+                    continue;
+                }
+                if let Ok(b) = fs::read(e.path()) {
+                    if let Ok(q) = serde_json::from_slice::<BucketQuota>(&b) {
+                        if q.account_id.as_deref() == Some(account_id)
+                            && self.bucket_dir(&q.bucket).exists()
+                        {
+                            out.push(q.bucket);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn compute_account_usage_locked(
+        &self,
+        map: &mut HashMap<String, BucketUsageSummary>,
+        account_id: &str,
+    ) -> (BucketUsageSummary, usize) {
+        let buckets = self.list_account_buckets(account_id);
+        let mut agg = BucketUsageSummary::default();
+        for b in &buckets {
+            let u = self.get_or_init_bucket_usage_locked(map, b);
+            agg.total_bytes = agg.total_bytes.saturating_add(u.total_bytes);
+            agg.objects_count = agg.objects_count.saturating_add(u.objects_count);
+            agg.recordings_bytes = agg.recordings_bytes.saturating_add(u.recordings_bytes);
+            agg.voicemail_bytes = agg.voicemail_bytes.saturating_add(u.voicemail_bytes);
+            agg.conversations_bytes = agg.conversations_bytes.saturating_add(u.conversations_bytes);
+            agg.meetings_bytes = agg.meetings_bytes.saturating_add(u.meetings_bytes);
+            agg.other_bytes = agg.other_bytes.saturating_add(u.other_bytes);
+        }
+        agg.updated_at = Utc::now().to_rfc3339();
+        (agg, buckets.len())
+    }
+
+    pub fn get_account_usage(&self, account_id: &str) -> (BucketUsageSummary, usize) {
+        if let Ok(mut guard) = self.usage_cache.lock() {
+            return self.compute_account_usage_locked(&mut guard, account_id);
+        }
+        (BucketUsageSummary::default(), 0)
     }
 
     pub fn set_bucket_quota(&self, bucket: &str, max_bytes: u64) -> Result<BucketQuota, String> {
@@ -1306,8 +1422,31 @@ impl S3State {
         voicemail_reserve_bytes: u64,
         fifo_evict: bool,
     ) -> Result<BucketQuota, String> {
+        let prev_account = self.get_bucket_quota(bucket).and_then(|p| p.account_id);
+        self.set_bucket_quota_policy_with_account(
+            bucket,
+            max_bytes,
+            voicemail_reserve_bytes,
+            fifo_evict,
+            prev_account,
+        )
+    }
+
+    pub fn set_bucket_quota_policy_with_account(
+        &self,
+        bucket: &str,
+        max_bytes: u64,
+        voicemail_reserve_bytes: u64,
+        fifo_evict: bool,
+        account_id: Option<String>,
+    ) -> Result<BucketQuota, String> {
         if !is_valid_bucket_name(bucket) {
             return Err("InvalidBucketName".to_string());
+        }
+        if let Some(ref acct) = account_id {
+            if !is_valid_account_id(acct) {
+                return Err("InvalidAccountId".to_string());
+            }
         }
         let clamped_reserve = if max_bytes > 0 {
             voicemail_reserve_bytes.min(max_bytes)
@@ -1319,6 +1458,7 @@ impl S3State {
             max_bytes,
             voicemail_reserve_bytes: clamped_reserve,
             fifo_evict,
+            account_id,
             updated_at: Utc::now().to_rfc3339(),
         };
         atomic_write_json(&self.quota_path(bucket), &q).map_err(|e| e.to_string())?;
@@ -1420,7 +1560,7 @@ impl S3State {
         {
             return; // Feasibility guard: never evict existing media if incoming object still cannot fit
         }
-        for (p, m) in candidates {
+        for (p, _m) in candidates {
             if base_used.saturating_add(new_size) <= effective_ceiling {
                 break;
             }
@@ -1439,7 +1579,7 @@ impl S3State {
     }
 
     /// Computes the maximum bytes allowed for an incoming upload stream (`PutObject` or `UploadPart`),
-    /// returning `None` when the bucket has no quota (`max_bytes == 0`).
+    /// enforcing BOTH any shared global `AccountQuota` AND any per-bucket `BucketQuota`.
     pub fn max_ingest_budget_bytes(
         &self,
         bucket: &str,
@@ -1447,25 +1587,62 @@ impl S3State {
         staged_multipart_bytes: u64,
     ) -> Option<u64> {
         let q = self.get_bucket_quota(bucket)?;
-        if q.max_bytes == 0 {
-            return None;
+        let mut out_budget: Option<u64> = None;
+
+        if let Some(ref acct_id) = q.account_id {
+            if let Some(aq) = self.get_account_quota(acct_id) {
+                if aq.max_bytes > 0 {
+                    let acct_ceiling = if is_voicemail_key(key) {
+                        aq.max_bytes
+                    } else {
+                        aq.max_bytes
+                            .saturating_sub(aq.voicemail_reserve_bytes.min(aq.max_bytes))
+                    };
+                    let mut other_bytes = 0u64;
+                    for b in self.list_account_buckets(acct_id) {
+                        if b != bucket {
+                            other_bytes =
+                                other_bytes.saturating_add(self.get_bucket_usage(&b).total_bytes);
+                        }
+                    }
+                    let acct_rem = if aq.fifo_evict || q.fifo_evict {
+                        acct_ceiling
+                            .saturating_sub(other_bytes)
+                            .saturating_sub(staged_multipart_bytes)
+                    } else {
+                        let current = self.bucket_logical_bytes(bucket, Some(key));
+                        acct_ceiling
+                            .saturating_sub(other_bytes)
+                            .saturating_sub(current)
+                            .saturating_sub(staged_multipart_bytes)
+                    };
+                    out_budget = Some(acct_rem);
+                }
+            }
         }
-        let effective_ceiling = if is_voicemail_key(key) {
-            q.max_bytes
-        } else {
-            q.max_bytes
-                .saturating_sub(q.voicemail_reserve_bytes.min(q.max_bytes))
-        };
-        if q.fifo_evict {
-            Some(effective_ceiling.saturating_sub(staged_multipart_bytes))
-        } else {
-            let current = self.bucket_logical_bytes(bucket, Some(key));
-            Some(
+
+        if q.max_bytes > 0 {
+            let effective_ceiling = if is_voicemail_key(key) {
+                q.max_bytes
+            } else {
+                q.max_bytes
+                    .saturating_sub(q.voicemail_reserve_bytes.min(q.max_bytes))
+            };
+            let bucket_rem = if q.fifo_evict {
+                effective_ceiling.saturating_sub(staged_multipart_bytes)
+            } else {
+                let current = self.bucket_logical_bytes(bucket, Some(key));
                 effective_ceiling
                     .saturating_sub(current)
-                    .saturating_sub(staged_multipart_bytes),
-            )
+                    .saturating_sub(staged_multipart_bytes)
+            };
+            out_budget = Some(match out_budget {
+                Some(prev) => prev.min(bucket_rem),
+                None => bucket_rem,
+            });
         }
+
+        out_budget
     }
 
     pub fn physical_disk_space(&self) -> (u64, u64, u64) {
@@ -1865,6 +2042,56 @@ impl S3State {
         };
 
         if let Some(q) = self.get_bucket_quota(bucket) {
+            // 1. Enforce Shared Global Account Quota across all cells of the customer (`account_id`)
+            if let Some(ref acct_id) = q.account_id {
+                if let Some(aq) = self.get_account_quota(acct_id) {
+                    if aq.max_bytes > 0 {
+                        let mut other_buckets_bytes = 0u64;
+                        for b in self.list_account_buckets(acct_id) {
+                            if b != bucket {
+                                let sib = self.get_or_init_bucket_usage_locked(&mut usage_guard, &b);
+                                other_buckets_bytes =
+                                    other_buckets_bytes.saturating_add(sib.total_bytes);
+                            }
+                        }
+                        let acct_ceiling = if is_voicemail_key(key) {
+                            aq.max_bytes
+                        } else {
+                            aq.max_bytes
+                                .saturating_sub(aq.voicemail_reserve_bytes.min(aq.max_bytes))
+                        };
+                        let local_budget_ceiling = acct_ceiling.saturating_sub(other_buckets_bytes);
+                        if base_used.saturating_add(total_size) > local_budget_ceiling
+                            && (aq.fifo_evict || q.fifo_evict)
+                        {
+                            self.evict_fifo_candidates_locked(
+                                bucket,
+                                key,
+                                &mut summary,
+                                &mut base_used,
+                                total_size,
+                                local_budget_ceiling,
+                            );
+                        }
+                        let acct_projected = other_buckets_bytes
+                            .saturating_add(base_used)
+                            .saturating_add(total_size);
+                        if acct_projected > acct_ceiling {
+                            let _ = atomic_write_json(&self.usage_path(bucket), &summary);
+                            usage_guard.insert(bucket.to_string(), summary);
+                            return Err((
+                                StatusCode::INSUFFICIENT_STORAGE,
+                                format!(
+                                    "QuotaExceeded: shared account '{}' ceiling is {} bytes (max={}, voicemail_reserve={}), projected global usage across cells is {} bytes",
+                                    acct_id, acct_ceiling, aq.max_bytes, aq.voicemail_reserve_bytes, acct_projected
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // 2. Enforce optional per-bucket sub-cap if configured (`q.max_bytes > 0`)
             if q.max_bytes > 0 {
                 let effective_ceiling = if is_voicemail_key(key) {
                     q.max_bytes
@@ -2545,6 +2772,10 @@ struct ProvisionTenantBucketRequest {
     voicemail_reserve_bytes: u64,
     #[serde(default)]
     fifo_evict: bool,
+    account_id: Option<String>,
+    account_max_bytes: Option<u64>,
+    #[serde(default)]
+    override_account_quota: bool,
     access_key: Option<String>,
     secret_key: Option<String>,
     principal_id: Option<String>,
@@ -2588,12 +2819,30 @@ async fn admin_quota_summary_handler(
 
     let mut total_provisioned_quota_bytes = 0u64;
     let mut total_logical_used_bytes = 0u64;
+    let mut counted_accounts = std::collections::HashSet::new();
+    let mut accounts_out = Vec::new();
     let mut buckets_out = Vec::new();
     for b in bucket_names {
         let q = state.get_bucket_quota(&b);
         let u = state.get_bucket_usage(&b);
-        let max_b = q.as_ref().map(|x| x.max_bytes).unwrap_or(0);
-        total_provisioned_quota_bytes = total_provisioned_quota_bytes.saturating_add(max_b);
+        if let Some(acct_id) = q.as_ref().and_then(|x| x.account_id.clone()) {
+            if counted_accounts.insert(acct_id.clone()) {
+                if let Some(aq) = state.get_account_quota(&acct_id) {
+                    total_provisioned_quota_bytes =
+                        total_provisioned_quota_bytes.saturating_add(aq.max_bytes);
+                    let (au, bcount) = state.get_account_usage(&acct_id);
+                    accounts_out.push(serde_json::json!({
+                        "account_id": acct_id,
+                        "buckets_count": bcount,
+                        "quota": aq,
+                        "usage": au,
+                    }));
+                }
+            }
+        } else {
+            let max_b = q.as_ref().map(|x| x.max_bytes).unwrap_or(0);
+            total_provisioned_quota_bytes = total_provisioned_quota_bytes.saturating_add(max_b);
+        }
         total_logical_used_bytes = total_logical_used_bytes.saturating_add(u.total_bytes);
         buckets_out.push(serde_json::json!({
             "bucket": b,
@@ -2624,6 +2873,7 @@ async fn admin_quota_summary_handler(
         "total_provisioned_quota_bytes": total_provisioned_quota_bytes,
         "total_logical_used_bytes": total_logical_used_bytes,
         "overcommit_ratio": overcommit_ratio,
+        "accounts": accounts_out,
         "buckets": buckets_out,
     }))
     .into_response()
@@ -2673,11 +2923,59 @@ async fn admin_provision_tenant_handler(
         )
             .into_response();
     }
-    let quota = match state.set_bucket_quota_policy(
+    let clean_account_id = req
+        .account_id
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut account_quota_out: Option<AccountQuota> = None;
+    let mut bucket_max_bytes = req.max_bytes;
+
+    if let Some(ref acct_id) = clean_account_id {
+        let requested_acct_max = req.account_max_bytes.unwrap_or(req.max_bytes);
+        let final_acct_max = if req.override_account_quota {
+            requested_acct_max
+        } else {
+            state
+                .get_account_quota(acct_id)
+                .map(|prev| prev.max_bytes.max(requested_acct_max))
+                .unwrap_or(requested_acct_max)
+        };
+        let final_acct_reserve = if req.override_account_quota {
+            req.voicemail_reserve_bytes
+        } else {
+            state
+                .get_account_quota(acct_id)
+                .map(|prev| prev.voicemail_reserve_bytes.max(req.voicemail_reserve_bytes))
+                .unwrap_or(req.voicemail_reserve_bytes)
+        };
+        match state.set_account_quota_policy(
+            acct_id,
+            final_acct_max,
+            final_acct_reserve,
+            req.fifo_evict,
+        ) {
+            Ok(aq) => account_quota_out = Some(aq),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({"ok": false, "error": e})),
+                )
+                    .into_response()
+            }
+        }
+        if req.account_max_bytes.is_none() {
+            // Shared global pool mode: zero per-cell sub-cap unless caller explicitly sets both `account_max_bytes` and `max_bytes`
+            bucket_max_bytes = 0;
+        }
+    }
+
+    let quota = match state.set_bucket_quota_policy_with_account(
         &req.bucket,
-        req.max_bytes,
+        bucket_max_bytes,
         req.voicemail_reserve_bytes,
         req.fifo_evict,
+        clean_account_id,
     ) {
         Ok(q) => q,
         Err(e) => {
@@ -2736,6 +3034,7 @@ async fn admin_provision_tenant_handler(
         "ok": true,
         "bucket": req.bucket,
         "scoped_access_key": issued_ak,
+        "account_quota": account_quota_out,
         "quota": quota,
         "usage": usage,
     }))
@@ -2835,11 +3134,22 @@ async fn bucket_handler(
             if query.contains_key("quota-usage") || query.contains_key("quota") {
                 let q = state.get_bucket_quota(&bucket);
                 let u = state.get_bucket_usage(&bucket);
+                let (acct_quota, acct_usage, acct_buckets_count) =
+                    if let Some(acct_id) = q.as_ref().and_then(|x| x.account_id.as_deref()) {
+                        let aq = state.get_account_quota(acct_id);
+                        let (au, cnt) = state.get_account_usage(acct_id);
+                        (aq, Some(au), cnt)
+                    } else {
+                        (None, None, 0)
+                    };
                 return axum::Json(serde_json::json!({
                     "status": "ok",
                     "bucket": bucket,
                     "quota": q,
                     "usage": u,
+                    "account_quota": acct_quota,
+                    "account_usage": acct_usage,
+                    "account_buckets_count": acct_buckets_count,
                 }))
                 .into_response();
             }
@@ -4858,6 +5168,139 @@ mod tests {
         let cred = reloaded.lookup_principal("AKIATENANT1").unwrap();
         assert_eq!(cred.allowed_bucket.as_deref(), Some("vox-tenant1"));
         assert!(!reloaded.is_master_operator(&cred));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_shared_global_account_quota_across_vox_and_space_cells() {
+        let tmp =
+            std::env::temp_dir().join(format!("meshfs_s3_acct_quota_256_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let state = S3State::new(
+            &tmp.join("cas"),
+            &tmp.join("s3"),
+            "AKIAMASTEROP".to_string(),
+            "master-secret-key".to_string(),
+            "127.0.0.1:9000".to_string(),
+        )
+        .unwrap();
+
+        fs::create_dir_all(state.bucket_dir("vox-acme1")).unwrap();
+        fs::create_dir_all(state.bucket_dir("space-acme1")).unwrap();
+        fs::create_dir_all(state.bucket_dir("vox-other")).unwrap();
+
+        // Shared Global Account Pool for `acct_acme`: 2000 bytes max, 200 bytes voicemail reserve -> 1800 bytes shared data ceiling
+        state
+            .set_account_quota_policy("acct_acme", 2000, 200, false)
+            .unwrap();
+        state
+            .set_bucket_quota_policy_with_account(
+                "vox-acme1",
+                0,
+                200,
+                false,
+                Some("acct_acme".to_string()),
+            )
+            .unwrap();
+        state
+            .set_bucket_quota_policy_with_account(
+                "space-acme1",
+                0,
+                0,
+                false,
+                Some("acct_acme".to_string()),
+            )
+            .unwrap();
+
+        // Isolated second customer `acct_other`
+        state
+            .set_account_quota_policy("acct_other", 5000, 200, false)
+            .unwrap();
+        state
+            .set_bucket_quota_policy_with_account(
+                "vox-other",
+                0,
+                200,
+                false,
+                Some("acct_other".to_string()),
+            )
+            .unwrap();
+
+        // 1. VOX cell uploads 700B WAV recording -> global usage = 700B
+        state
+            .put_object(
+                "vox-acme1",
+                "recordings/2026/11/call-01.wav",
+                &vec![0x11u8; 700],
+                "audio/wav".to_string(),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap();
+
+        // 2. SHAPER Space cell uploads 1000B document -> global usage = 1700B (<= 1800B OK!)
+        state
+            .put_object(
+                "space-acme1",
+                "docs/contract.pdf",
+                &vec![0x22u8; 1000],
+                "application/pdf".to_string(),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap();
+
+        let (au1, bcnt1) = state.get_account_usage("acct_acme");
+        assert_eq!(bcnt1, 2);
+        assert_eq!(au1.total_bytes, 1700);
+        assert_eq!(au1.recordings_bytes, 700);
+        assert_eq!(au1.other_bytes, 1000);
+
+        // 3. Space cell tries to upload 200B more -> 1700 + 200 = 1900 > 1800 shared ceiling -> 507!
+        let err_space = state
+            .put_object(
+                "space-acme1",
+                "docs/overflow.pdf",
+                &vec![0x33u8; 200],
+                "application/pdf".to_string(),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err_space.0, StatusCode::INSUFFICIENT_STORAGE);
+
+        // 4. Urgent 150B voicemail on VOX cell STILL SUCCEEDS using the shared account's vital voicemail reserve (1850 <= 2000)!
+        state
+            .put_object(
+                "vox-acme1",
+                "voicemail/101/msg-urgent.wav",
+                &vec![0x44u8; 150],
+                "audio/wav".to_string(),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap();
+        let (au2, _) = state.get_account_usage("acct_acme");
+        assert_eq!(au2.total_bytes, 1850);
+        assert_eq!(au2.voicemail_bytes, 150);
+
+        // 5. Other customer `acct_other` is completely unaffected
+        state
+            .put_object(
+                "vox-other",
+                "meetings/team.webm",
+                &vec![0x55u8; 2500],
+                "video/webm".to_string(),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap();
 
         let _ = fs::remove_dir_all(&tmp);
     }
